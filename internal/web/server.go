@@ -4,9 +4,12 @@ import (
 	"embed"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +20,7 @@ import (
 	"github.com/amahane-love/amahane-sla/internal/store"
 )
 
-//go:embed static/index.html
+//go:embed static
 var staticFS embed.FS
 
 type cachedSnapshot struct {
@@ -52,11 +55,20 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /assets/", s.handleAsset)
 	mux.HandleFunc("POST /internal/ingest", s.handleIngest)
 	mux.HandleFunc("GET /internal/sync", s.handleSync)
 	mux.HandleFunc("GET /internal/targets", s.handleTargets)
 	mux.HandleFunc("GET /", s.handleIndex)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// ServeMux redirects unclean paths before dispatching, so reject them
+		// explicitly in the asset subtree without altering other routes.
+		if strings.HasPrefix(r.URL.Path, assetPrefix) && assetName(r.URL) == "" {
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) resolveProject(r *http.Request) string {
@@ -86,6 +98,40 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Region:     s.cfg.HubRegion,
 		ServerTime: time.Now().UTC(),
 	})
+}
+
+const assetPrefix = "/assets/"
+
+func assetName(u *url.URL) string {
+	name := strings.TrimPrefix(u.Path, assetPrefix)
+	if name == "." || !fs.ValidPath(name) || strings.Contains(name, `\`) || u.EscapedPath() != u.Path {
+		return ""
+	}
+	return name
+}
+
+func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
+	name := assetName(r.URL)
+	var contentType string
+	switch path.Ext(name) {
+	case ".woff2":
+		contentType = "font/woff2"
+	case ".webp":
+		contentType = "image/webp"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	data, err := staticFS.ReadFile("static/assets/" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
