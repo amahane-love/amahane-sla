@@ -1,0 +1,21 @@
+[Unit]
+Description=Amahane External SLA Probe
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amahane-sla
+Group=amahane-sla
+EnvironmentFile=/etc/amahane-sla/probe.env
+ExecStart=/usr/local/bin/sla-probe
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

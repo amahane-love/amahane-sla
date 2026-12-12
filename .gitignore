@@ -1,0 +1,8 @@
+/sla-hub
+/sla-probe
+/dist/
+*.db
+*.db-wal
+*.db-shm
+*.env
+!*.env.example

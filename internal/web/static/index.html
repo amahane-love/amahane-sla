@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow, noarchive" />
+  <title>amahane · status</title>
+  <style>
+    :root {
+      --bg: #0f1014;
+      --surface: #17181f;
+      --border: #282a34;
+      --heading: #f2f3f7;
+      --text: #c9ccd6;
+      --muted: #8a8f9e;
+      --accent: #a6c4e5;
+      --ok: #8fbf9f;
+      --degraded: #d9b36c;
+      --down: #d97c74;
+      --maint: #7ea8d8;
+      --nodata: #2c2c34;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 48px 20px 80px; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 24px; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 800; color: var(--heading); text-decoration: none; font-size: 16px; letter-spacing: -.01em; }
+    .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px rgba(166,196,229,.14); }
+    .lang-switch { display: inline-flex; gap: 6px; }
+    .lang-btn {
+      background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+      padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 700;
+    }
+    .lang-btn.active { color: var(--heading); border-color: var(--accent); }
+    h1 { margin: 0; font-size: 40px; line-height: 1.1; color: var(--heading); letter-spacing: -.02em; }
+    h1 em { font-style: normal; color: var(--accent); }
+    .overall {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 12px;
+      margin: 24px 0 0; padding: 16px 0;
+      border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+      font-size: 16px; font-weight: 700; color: var(--heading);
+    }
+    .overall small { margin-left: auto; color: var(--muted); font-size: 12px; font-weight: 600; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+    [data-state="ok"] .dot { background: var(--ok); box-shadow: 0 0 0 3px rgba(143,191,159,.18); }
+    [data-state="degraded"] .dot { background: var(--degraded); box-shadow: 0 0 0 3px rgba(217,179,108,.18); }
+    [data-state="down"] .dot { background: var(--down); box-shadow: 0 0 0 3px rgba(217,124,116,.18); }
+    [data-state="maintenance"] .dot { background: var(--maint); box-shadow: 0 0 0 3px rgba(126,168,216,.18); }
+
+    section { margin-top: 40px; }
+    h2 { margin: 0 0 12px; font-size: 20px; color: var(--heading); }
+    .table { border-bottom: 1px solid var(--border); }
+    .row {
+      display: grid; grid-template-columns: minmax(250px, 320px) minmax(0, 1fr);
+      gap: 16px 32px; padding: 20px 0; border-top: 1px solid var(--border);
+    }
+    .comp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .comp-head h3 { margin: 0; font-size: 16px; font-weight: 800; color: var(--heading); }
+    .badge {
+      border: 1px solid var(--border); border-radius: 4px; padding: 2px 6px;
+      font-size: 10.5px; font-weight: 700; color: var(--muted);
+    }
+    .uptimes { display: flex; flex-wrap: wrap; gap: 16px; margin: 12px 0 0; }
+    .uptimes dt { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+    .uptimes dd { margin: 2px 0 0; font-size: 13px; font-weight: 700; color: var(--heading); }
+    .uptimes small { display: block; font-size: 10px; color: var(--muted); font-weight: 600; }
+
+    .main-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      margin-bottom: 10px; font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: .04em; color: var(--muted);
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+      padding: 4px 10px; font-size: 12px; font-weight: 700; text-transform: none; letter-spacing: 0;
+      color: var(--heading);
+    }
+    .bands { display: flex; gap: 2px; height: 32px; }
+    .band {
+      flex: 1 1 0; min-width: 0; border: 0; padding: 0; border-radius: 2px;
+      background: var(--nodata); cursor: help;
+    }
+    .band[data-state="ok"] { background: var(--ok); }
+    .band[data-state="degraded"] { background: var(--degraded); }
+    .band[data-state="down"] { background: var(--down); }
+    .band[data-state="maintenance"] { background: var(--maint); }
+
+    .observers { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .obs-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .obs-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-weight: 700; color: var(--heading); }
+    .obs-meta { font-size: 12px; color: var(--muted); }
+    .quorum-banner {
+      margin-bottom: 12px; padding: 10px 14px; border-radius: 8px;
+      background: var(--surface); border: 1px solid var(--border);
+      font-size: 13px; color: var(--text);
+    }
+
+    .legend {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 18px;
+      margin-top: 26px; font-size: 12px; font-weight: 700; color: var(--muted);
+    }
+    .legend span { display: inline-flex; align-items: center; gap: 8px; }
+    .legend i { width: 10px; height: 10px; border-radius: 2px; background: var(--nodata); display: inline-block; }
+    .legend i[data-state="ok"] { background: var(--ok); }
+    .legend i[data-state="degraded"] { background: var(--degraded); }
+    .legend i[data-state="down"] { background: var(--down); }
+    .legend i[data-state="maintenance"] { background: var(--maint); }
+    .legend-note { margin-left: auto; font-weight: 600; }
+    .retry {
+      border: 1px solid var(--border); background: transparent; color: var(--heading);
+      border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 13px;
+    }
+    @media (max-width: 760px) {
+      h1 { font-size: 32px; }
+      .row { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+      .legend-note { margin-left: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <a class="brand" href="/"><span class="brand-dot"></span>amahane · external sla</a>
+      <div class="lang-switch">
+        <button class="lang-btn active" id="btn-ru" type="button">RU</button>
+        <button class="lang-btn" id="btn-en" type="button">EN</button>
+      </div>
+    </div>
+
+    <header>
+      <h1 id="page-title">Статус <em>платформы</em></h1>
+      <div class="overall" id="overall" data-state="unknown">
+        <span class="dot"></span>
+        <span id="overall-text">Загружаем данные о доступности…</span>
+        <small id="updated-at"></small>
+      </div>
+    </header>
+
+    <main id="content"></main>
+
+    <footer class="legend" id="legend">
+      <span><i data-state="ok"></i><b data-i18n="ok">Работает</b></span>
+      <span><i data-state="degraded"></i><b data-i18n="degraded">Нестабильно</b></span>
+      <span><i data-state="down"></i><b data-i18n="down">Сбой</b></span>
+      <span><i data-state="maintenance"></i><b data-i18n="maintenance">Обслуживание</b></span>
+      <span><i data-state="nodata"></i><b data-i18n="nodata">Нет данных</b></span>
+      <span class="legend-note" id="legend-note">Каждая полоса — один день. Обновляется каждые 30–60 секунд</span>
+    </footer>
+  </div>
+
+  <script>
+    let lang = (navigator.language || '').startsWith('ru') ? 'ru' : 'en';
+    let lastData = null;
+
+    const dict = {
+      ru: {
+        titleHtml: 'Статус <em>платформы</em>',
+        loading: 'Загружаем данные о доступности…',
+        loadErr: 'Не удалось загрузить статус',
+        retry: 'Повторить',
+        updated: 'обновлено',
+        services: 'Сервисы',
+        nodes: 'Игровые узлы',
+        observers: 'Точки наблюдения (SLA-кластер)',
+        quorumFull: 'Кворум активен: оба SLA-узла подтверждают состояние.',
+        quorumFallback: 'Резервный режим: один из SLA-узлов недоступен, наблюдение ведётся в одиночном гистерезисе.',
+        capacityFull: 'Места заполнены',
+        capacityOpen: 'Принимает серверы',
+        daysLabel: 'Доступность за 90 дн.',
+        history: 'истории',
+        of: 'из',
+        lowHist: 'мало истории',
+        legendNote: 'Каждая полоса — один день. Независимый внешний мониторинг',
+        states: { ok: 'Работает', degraded: 'Нестабильно', down: 'Сбой', maintenance: 'Обслуживание', unknown: 'Нет данных', nodata: 'Нет данных' },
+        overall: {
+          ok: 'Все системы работают',
+          degraded: 'Наблюдаются перебои',
+          down: 'Авария: часть платформы недоступна',
+          maintenance: 'Идёт плановое обслуживание',
+          unknown: 'Данных о доступности пока недостаточно'
+        },
+        windows: [['24h','24ч'],['7d','7д'],['30d','30д'],['90d','90д']],
+        lastSeen: 'пульс',
+        selfTag: 'текущий узел'
+      },
+      en: {
+        titleHtml: 'Platform <em>status</em>',
+        loading: 'Loading availability data…',
+        loadErr: 'Could not load status',
+        retry: 'Retry',
+        updated: 'updated',
+        services: 'Services',
+        nodes: 'Game nodes',
+        observers: 'SLA Observers',
+        quorumFull: 'Quorum active: multiple SLA observers confirm availability.',
+        quorumFallback: 'Fallback single-observer mode: peer SLA node is unreachable, hysteresis guard active.',
+        capacityFull: 'Capacity full',
+        capacityOpen: 'Accepting servers',
+        daysLabel: '90-day availability',
+        history: 'history',
+        of: 'of',
+        lowHist: 'insufficient history',
+        legendNote: 'Each band is one day. Independent out-of-band monitoring',
+        states: { ok: 'Operational', degraded: 'Degraded', down: 'Outage', maintenance: 'Maintenance', unknown: 'No data', nodata: 'No data' },
+        overall: {
+          ok: 'All systems operational',
+          degraded: 'Some systems are having trouble',
+          down: 'Outage: part of the platform is unavailable',
+          maintenance: 'Scheduled maintenance in progress',
+          unknown: 'Availability data is incomplete'
+        },
+        windows: [['24h','24h'],['7d','7d'],['30d','30d'],['90d','90d']],
+        lastSeen: 'last seen',
+        selfTag: 'serving'
+      }
+    };
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function fmtUptime(v) {
+      return (v === null || v === undefined) ? '—' : Number(v).toFixed(2) + '%';
+    }
+
+    function fmtDate(v) {
+      if (!v) return '';
+      return new Intl.DateTimeFormat(lang === 'ru' ? 'ru-RU' : 'en-US', {
+        day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit'
+      }).format(new Date(v));
+    }
+
+    function overallState(components) {
+      if (!components || !components.length) return 'unknown';
+      const order = ['down', 'degraded', 'maintenance', 'unknown', 'ok'];
+      return order.find(s => components.some(c => c.status === s)) || 'unknown';
+    }
+
+    function render() {
+      const t = dict[lang];
+      document.documentElement.lang = lang;
+      document.getElementById('btn-ru').classList.toggle('active', lang === 'ru');
+      document.getElementById('btn-en').classList.toggle('active', lang === 'en');
+      document.getElementById('page-title').innerHTML = t.titleHtml;
+      document.getElementById('legend-note').textContent = t.legendNote;
+      for (const el of document.querySelectorAll('[data-i18n]')) {
+        el.textContent = t.states[el.getAttribute('data-i18n')] || '';
+      }
+
+      if (!lastData) return;
+      const ov = overallState(lastData.components);
+      const ovEl = document.getElementById('overall');
+      ovEl.setAttribute('data-state', ov);
+      document.getElementById('overall-text').textContent = t.overall[ov] || t.overall.unknown;
+      document.getElementById('updated-at').textContent = t.updated + ' ' + fmtDate(lastData.generatedAt);
+
+      const content = document.getElementById('content');
+      let html = '';
+
+      for (const grp of [{ title: t.services, kind: 'service' }, { title: t.nodes, kind: 'node' }]) {
+        const items = (lastData.components || []).filter(c => c.kind === grp.kind);
+        if (!items.length) continue;
+        html += `<section><h2>${esc(grp.title)}</h2><div class="table">`;
+        for (const c of items) {
+          const days = c.days || [];
+          const known = days.filter(d => d.state !== 'nodata').length;
+          const total = days.length || 90;
+          const capBadge = c.kind === 'node' && c.capacity
+            ? `<span class="badge">${esc(c.capacity === 'full' ? t.capacityFull : t.capacityOpen)}</span>` : '';
+          const qBadge = c.quorumSummary ? `<span class="badge">${esc(c.quorumSummary)}</span>` : '';
+          const codeBadge = c.nodeCode ? `<span class="badge">${esc(c.nodeCode)}</span>` : '';
+
+          let upHtml = '';
+          for (const [k, lbl] of t.windows) {
+            const val = c.uptime ? c.uptime[k] : null;
+            const insuf = (val === null || val === undefined) && (c.coverage?.[k]?.insufficient || ((k === '30d' || k === '90d') && known < total));
+            upHtml += `<div><dt>${esc(lbl)}</dt><dd>${esc(fmtUptime(val))}${insuf ? `<small>${esc(t.lowHist)}</small>` : ''}</dd></div>`;
+          }
+
+          let bandsHtml = '';
+          for (const d of days) {
+            const stText = t.states[d.state] || t.states.nodata;
+            const upTxt = (d.uptime !== null && d.uptime !== undefined) ? `, ${fmtUptime(d.uptime)}` : '';
+            const lbl = `${d.day}: ${stText}${upTxt}`;
+            bandsHtml += `<button class="band" type="button" data-state="${esc(d.state)}" title="${esc(lbl)}" aria-label="${esc(lbl)}"></button>`;
+          }
+
+          html += `
+            <article class="row">
+              <div>
+                <div class="comp-head"><h3>${esc(c.name)}</h3>${codeBadge}${capBadge}${qBadge}</div>
+                <dl class="uptimes">${upHtml}</dl>
+              </div>
+              <div>
+                <div class="main-top">
+                  <span>${esc(t.daysLabel)} ${known < total ? `(${esc(t.history)}: ${known} ${esc(t.of)} ${total})` : ''}</span>
+                  <span class="pill" data-state="${esc(c.status)}"><span class="dot"></span>${esc(t.states[c.status] || t.states.unknown)}</span>
+                </div>
+                <div class="bands">${bandsHtml}</div>
+              </div>
+            </article>`;
+        }
+        html += `</div></section>`;
+      }
+
+      if (lastData.quorum && (lastData.quorum.observers || []).length) {
+        const q = lastData.quorum;
+        const banner = q.mode === 'fallback_single' ? t.quorumFallback : t.quorumFull;
+        html += `<section><h2>${esc(t.observers)}</h2><div class="quorum-banner">${esc(banner)} (${q.healthyCount}/${q.observerCount})</div><div class="observers">`;
+        for (const obs of q.observers) {
+          const seen = obs.lastSeenAt ? `${t.lastSeen}: ${fmtDate(obs.lastSeenAt)}` : '—';
+          const selfTxt = obs.self ? ` · ${t.selfTag}` : '';
+          html += `
+            <div class="obs-card" data-state="${esc(obs.status)}">
+              <div class="obs-top">
+                <span>${esc(obs.probeId)} (${esc(obs.region)})</span>
+                <span class="pill" data-state="${esc(obs.status)}"><span class="dot"></span>${esc(t.states[obs.status] || obs.status)}</span>
+              </div>
+              <div class="obs-meta">${esc(obs.role)}${esc(selfTxt)} · ${esc(seen)}</div>
+            </div>`;
+        }
+        html += `</div></section>`;
+      }
+
+      content.innerHTML = html;
+    }
+
+    async function load() {
+      try {
+        const res = await fetch('/api/status', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        lastData = await res.json();
+        render();
+      } catch (e) {
+        const t = dict[lang];
+        const ovEl = document.getElementById('overall');
+        ovEl.setAttribute('data-state', 'down');
+        document.getElementById('overall-text').innerHTML = `${esc(t.loadErr)} <button class="retry" type="button" onclick="load()">${esc(t.retry)}</button>`;
+      }
+    }
+
+    document.getElementById('btn-ru').addEventListener('click', () => { lang = 'ru'; render(); });
+    document.getElementById('btn-en').addEventListener('click', () => { lang = 'en'; render(); });
+    load();
+    setInterval(load, 30000);
+  </script>
+</body>
+</html>

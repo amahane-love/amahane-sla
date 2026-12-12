@@ -1,0 +1,22 @@
+[Unit]
+Description=Amahane External SLA Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amahane-sla
+Group=amahane-sla
+EnvironmentFile=/etc/amahane-sla/hub.env
+ExecStart=/usr/local/bin/sla-hub
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/amahane-sla
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
