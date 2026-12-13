@@ -1512,6 +1512,48 @@ func TestProbeFailureReasonIsSanitised(t *testing.T) {
 
 // --- public response --------------------------------------------------------
 
+func TestBuildResponseAllProjects(t *testing.T) {
+	inputs := []ComponentInput{
+		{ID: "main:site", Project: "main", Kind: "service", Name: "Site"},
+		{ID: "cloud:site", Project: "cloud", Kind: "service", Name: "Site"},
+		{ID: "node:eu-1", Project: "cloud", Kind: "node", Name: "EU-1", NodeCode: "eu-1"},
+		{ID: "dns:site", Project: "dns", Kind: "service", Name: "Site"},
+	}
+	response := BuildResponse(referenceNoon, "all", inputs, DefaultPolicy())
+	payload, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Decode just the identity fields to check their public names and omission rules.
+	var wire struct {
+		Project    string `json:"project"`
+		Components []struct {
+			ID       *string `json:"id"`
+			Project  string  `json:"project"`
+			NodeCode string  `json:"nodeCode"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(payload, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Project != "all" || len(wire.Components) != len(inputs) {
+		t.Fatalf("project=%q, components=%d; want all and %d components", wire.Project, len(wire.Components), len(inputs))
+	}
+	for i, input := range inputs {
+		comp := wire.Components[i]
+		if comp.Project != input.Project {
+			t.Errorf("component %d wire project=%q; want %q", i, comp.Project, input.Project)
+		}
+		if input.Kind == "node" {
+			if comp.ID != nil || comp.NodeCode != input.NodeCode {
+				t.Errorf("node identity = %+v; want omitted ID and nodeCode %q", comp, input.NodeCode)
+			}
+		} else if comp.ID == nil || *comp.ID != input.ID {
+			t.Errorf("service %d wire identity = %+v; want ID %q", i, comp, input.ID)
+		}
+	}
+}
+
 func TestBuildResponseDaysAndIdentity(t *testing.T) {
 	policy := DefaultPolicy()
 	asOf := referenceNoon

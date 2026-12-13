@@ -20,6 +20,21 @@ jobs:
           trap 'git remote set-url origin "https://github.com/${{ github.repository }}.git"' EXIT
           git fetch --depth=1 origin "${{ github.sha }}"
           git checkout FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Check and build status frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run check
+          npm run build
+      - name: Verify committed frontend assets
+        run: |
+          git diff --exit-code -- internal/web/static
+          test -z "$(git ls-files --others --exclude-standard -- internal/web/static)"
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod

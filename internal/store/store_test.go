@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"path/filepath"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,6 +74,39 @@ VALUES ('node:legacy', 1, '2026-12-13T12:00:00Z', '2026-12-13T12:00:00Z', 'wings
 		t.Fatalf("legacy observation policy = %d, err=%v; want 0", policy, err)
 	}
 	assertBridgeVersion(t, st, "node:legacy", "active", time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC), bridgeTargetVersion{})
+}
+
+func TestDirectQuorumSummaryCountsConfiguredObservers(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	slot := time.Date(2026, 12, 13, 12, 5, 0, 0, time.UTC)
+	peers := []config.ProbePeer{{ID: "sla-1"}, {ID: "sla-2"}, {ID: "sla-2"}, {ID: ""}, {ID: "origin-bridge"}}
+	st.SetExpectedObservers(peers[0].ID, peers[:2], time.Minute)
+	const componentID = "cloud:site"
+	if err := st.UpsertConfigTargets(ctx, "cloud", []config.TargetConfig{{
+		ComponentID: componentID, PublicID: "site", Kind: "service", ProbeType: "http", URL: "https://example.invalid/", IntervalSec: 60,
+	}}, slot); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"1/2 ok", "2/2 ok"} {
+		at := slot.Add(time.Duration(i+2) * time.Second)
+		if err := st.IngestReport(ctx, proto.ProbeReport{ProbeID: peers[i].ID, Samples: []proto.Sample{{
+			ComponentID: componentID, Source: sla.SourceService, IntervalSec: 60, SlotAt: slot, ObservedAt: at, Reachable: true,
+		}}}, "hub", at, true); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := st.BuildStatusResponse(ctx, at, "cloud", peers[0].ID, peers, time.Minute)
+		if err != nil || len(resp.Components) != 1 {
+			t.Fatalf("after vote %d: components=%d, err=%v", i+1, len(resp.Components), err)
+		}
+		if got := resp.Components[0]; got.Status != sla.StatusOK || got.QuorumSummary != want {
+			t.Fatalf("after vote %d: status=%q, summary=%q; want ok, %q", i+1, got.Status, got.QuorumSummary, want)
+		}
+		var storedVotes int
+		if err := st.db.QueryRow(`SELECT observer_count FROM quorum_observations WHERE component_id = ? AND slot_at = ?`, componentID, formatTime(slot)).Scan(&storedVotes); err != nil || storedVotes != i+1 {
+			t.Fatalf("after vote %d: stored observer_count=%d, err=%v; want actual vote count", i+1, storedVotes, err)
+		}
+	}
 }
 
 func TestQuorumTwoObserversAndFallbackHysteresis(t *testing.T) {
@@ -262,6 +296,97 @@ func TestPeerSyncAndBridgePreservation(t *testing.T) {
 	}
 }
 
+func TestBuildStatusResponseAllProjects(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Date(2026, 12, 13, 12, 0, 10, 0, time.UTC)
+	// Insert out of order and reuse public IDs across projects.
+	if err := st.UpsertConfigTargets(ctx, "main", []config.TargetConfig{
+		{ComponentID: "dns:resolver", PublicID: "dns:already-prefixed", Project: "dns", Kind: "service", Name: "A DNS resolver"},
+		{ComponentID: "cloud:site", PublicID: "site", Project: "cloud", Kind: "service", Name: "B Cloud site"},
+		{ComponentID: "main:site", PublicID: "site", Project: "main", Kind: "service", Name: "C Main site"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertBridgeNodes(ctx, "cloud", []BridgeNode{
+		{ComponentID: "node:eu-1", Name: "A EU-1", NodeCode: "eu-1"},
+		{ComponentID: "node:retired", Name: "Retired", NodeCode: "retired", OperatorStatus: "closed"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	peers := []config.ProbePeer{{ID: "sla-1", Role: "hub"}, {ID: "sla-2", Role: "hub"}}
+	if err := st.TouchObserver(ctx, peers[0].ID, "eu-1", "hub", "ok", 0, now); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := st.BuildStatusResponse(ctx, now, "  AlL  ", peers[0].ID, peers, time.Minute)
+	want := []struct{ project, kind, id, nodeCode string }{
+		{"main", "service", "main:site", ""},
+		{"cloud", "service", "cloud:site", ""},
+		{"cloud", "node", "", "eu-1"},
+		{"dns", "service", "dns:resolver", ""},
+	}
+	if err != nil || resp.Project != "all" || len(resp.Components) != len(want) {
+		t.Fatalf("all-project response: project=%q, components=%d, err=%v", resp.Project, len(resp.Components), err)
+	}
+	for i, w := range want {
+		got := resp.Components[i]
+		if got.Project != w.project || got.Kind != w.kind || got.ID != w.id || got.NodeCode != w.nodeCode {
+			t.Errorf("component %d: project=%q kind=%q ID=%q nodeCode=%q; want %+v", i, got.Project, got.Kind, got.ID, got.NodeCode, w)
+		}
+	}
+	if q := resp.Quorum; q.ObserverCount != 2 || q.HealthyCount != 1 || len(q.Observers) != 2 ||
+		q.Observers[0].ProbeID != "sla-1" || !q.Observers[0].Self || q.Observers[1].ProbeID != "sla-2" {
+		t.Fatalf("expected one shared observer list, got %+v", q)
+	}
+	for _, scope := range []struct{ project, publicID string }{{"main", "site"}, {"dns", "dns:already-prefixed"}} {
+		single, err := st.BuildStatusResponse(ctx, now, scope.project, peers[0].ID, peers, time.Minute)
+		if err != nil || single.Project != scope.project || len(single.Components) != 1 || single.Components[0].ID != scope.publicID {
+			t.Fatalf("single project %q: project=%q components=%+v err=%v", scope.project, single.Project, single.Components, err)
+		}
+		if !reflect.DeepEqual(single.Quorum, resp.Quorum) {
+			t.Errorf("single project %q quorum=%+v; want shared quorum %+v", scope.project, single.Quorum, resp.Quorum)
+		}
+	}
+}
+
+func TestBuildStatusResponseAllProjectsAvoidsServiceIDCollisions(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Date(2026, 12, 13, 12, 0, 10, 0, time.UTC)
+	if err := st.UpsertConfigTargets(ctx, "main", []config.TargetConfig{
+		{ComponentID: "main:website", PublicID: "site", Kind: "service", Name: "A Website"},
+		{ComponentID: "main:blocker", PublicID: "main:site", Kind: "service", Name: "B Blocker"},
+		{ComponentID: "main:main:site", PublicID: "main:main:site", Kind: "service", Name: "C Prefixed blocker"},
+		{ComponentID: "main:site", PublicID: "main:site", Kind: "service", Name: "D Site"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	peers := []config.ProbePeer{{ID: "sla-1"}, {ID: "sla-2"}, {ID: "sla-2"}, {ID: ""}, {ID: "origin-bridge"}}
+	for _, peer := range peers[:2] {
+		if err := st.TouchObserver(ctx, peer.ID, "eu", "hub", "ok", 0, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, err := st.BuildStatusResponse(ctx, now, "all", peers[0].ID, peers, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q := resp.Quorum; q.Mode != "quorum" || q.ObserverCount != 2 || q.HealthyCount != 2 || len(q.Observers) != 2 {
+		t.Errorf("duplicate and non-direct observers skewed quorum: %+v", q)
+	}
+	// The last service needs a suffix because both its internal ID and the
+	// project-prefixed fallback have already been claimed.
+	wantIDs := []string{"main:site", "main:blocker", "main:main:site", "main:main:site:2"}
+	if len(resp.Components) != len(wantIDs) {
+		t.Fatalf("got %d components; want %d", len(resp.Components), len(wantIDs))
+	}
+	for i, want := range wantIDs {
+		if got := resp.Components[i].ID; got != want {
+			t.Errorf("component %d ID = %q; want %q", i, got, want)
+		}
+	}
+}
+
 func TestDirectBridgeTargetsPeerSyncAndQuorumDuringOriginOutage(t *testing.T) {
 	ctx := context.Background()
 	st1, st2 := openTestStore(t), openTestStore(t)
@@ -364,7 +489,7 @@ func TestDirectBridgeTargetsPeerSyncAndQuorumDuringOriginOutage(t *testing.T) {
 		at := now.Add(time.Duration(6+i) * time.Minute)
 		ingest(st1, observers[0], at, false)
 		resp := status(st1, observers[0], at)
-		if resp.Quorum.Mode != "fallback_single" || resp.Components[0].QuorumSummary != "1/1 down" {
+		if resp.Quorum.Mode != "fallback_single" || resp.Components[0].QuorumSummary != "1/2 down" {
 			t.Fatalf("unexpected fallback status: %+v", resp)
 		}
 		transitions, err := st1.ReconcileTransitions(ctx, resp, at, time.Minute)
@@ -636,7 +761,7 @@ func TestUnexpectedObserverCannotHideStaleExpectedPeer(t *testing.T) {
 	if resp.Quorum.Mode != "fallback_single" || resp.Quorum.HealthyCount != 1 || resp.Quorum.ObserverCount != 3 {
 		t.Fatalf("expected one healthy configured observer and fallback, got %+v", resp.Quorum)
 	}
-	if len(resp.Components) != 1 || resp.Components[0].Status != sla.StatusDown || resp.Components[0].QuorumSummary != "1/1 down" {
+	if len(resp.Components) != 1 || resp.Components[0].Status != sla.StatusDown || resp.Components[0].QuorumSummary != "1/2 down" {
 		t.Fatalf("fallback should use the remaining hub’s vote, got %+v", resp.Components)
 	}
 }
@@ -734,8 +859,10 @@ func TestSlotQuorumSurvivesPeerRecoveryAndBridgeMigration(t *testing.T) {
 			st.SetExpectedObservers(peers[0].ID, peers, time.Minute)
 			direct := BridgeNode{ComponentID: "node:test", Configured: true, ProbeType: "http", ProbeURL: "https://8.8.8.8/health"}
 			node := direct
+			wantSummary := "1/2 down"
 			if legacy {
 				node.ProbeType, node.ProbeURL = "bridge", ""
+				wantSummary = "1/1 down"
 			}
 			assertStatus := func(at time.Time, mode string) StatusComponentExt {
 				t.Helper()
@@ -744,8 +871,8 @@ func TestSlotQuorumSurvivesPeerRecoveryAndBridgeMigration(t *testing.T) {
 					t.Fatalf("unexpected status mode/components at %s: %+v, %v", at, resp, err)
 				}
 				got := resp.Components[0]
-				if got.Status != sla.StatusDown || got.QuorumSummary != "1/1 down" {
-					t.Fatalf("single-observer outage disappeared at %s: %+v", at, got)
+				if got.Status != sla.StatusDown || got.QuorumSummary != wantSummary {
+					t.Fatalf("at %s: status=%q summary=%q; want down, %q", at, got.Status, got.QuorumSummary, wantSummary)
 				}
 				return got
 			}
@@ -955,7 +1082,7 @@ func TestUnexpectedObserverCannotCastQuorumVote(t *testing.T) {
 	check(now, sla.StatusUnknown, "")                    // Two healthy expected observers, even if the third is offline.
 	check(now.Add(4*time.Minute), sla.StatusUnknown, "") // A pending failure does not become eligible as peers go stale.
 	vote(peers[1].ID, now, true)
-	check(now, sla.StatusOK, "1/2 ok")
+	check(now, sla.StatusOK, "1/3 ok")
 }
 
 func TestFutureSamplesIgnoredAtIngestAndPeerSync(t *testing.T) {
@@ -990,7 +1117,7 @@ func TestFutureSamplesIgnoredAtIngestAndPeerSync(t *testing.T) {
 	}
 	// A whole-second slot is visible at a fractional asOf within the same second.
 	resp, err := st.BuildStatusResponse(ctx, now.Add(500*time.Millisecond), "cloud", peers[0].ID, peers, time.Minute)
-	if err != nil || len(resp.Components) != 1 || resp.Components[0].Status != sla.StatusOK || resp.Components[0].QuorumSummary != "1/1 ok" {
+	if err != nil || len(resp.Components) != 1 || resp.Components[0].Status != sla.StatusOK || resp.Components[0].QuorumSummary != "1/2 ok" {
 		t.Fatalf("future timestamp hid or altered a valid slot: %+v, %v", resp.Components, err)
 	}
 }

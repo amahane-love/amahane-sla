@@ -117,6 +117,7 @@ type DayBand struct {
 
 type ComponentStatus struct {
 	ID           string                     `json:"id,omitempty"`
+	Project      string                     `json:"project,omitempty"`
 	Kind         string                     `json:"kind"`
 	Name         string                     `json:"name"`
 	NodeCode     string                     `json:"nodeCode,omitempty"`
@@ -148,6 +149,7 @@ type CurrentInput struct {
 // storage key (including the "node:" prefix for a node) and is private for nodes.
 type ComponentInput struct {
 	ID           string
+	Project      string `json:"project,omitempty"`
 	Kind         string
 	Name         string
 	NodeCode     string

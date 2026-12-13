@@ -104,7 +104,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 const assetPrefix = "/assets/"
 
 func assetName(u *url.URL) string {
-	name := strings.TrimPrefix(u.Path, assetPrefix)
+	name, ok := strings.CutPrefix(u.Path, assetPrefix)
+	if !ok {
+		return ""
+	}
 	if name == "." || !fs.ValidPath(name) || strings.Contains(name, `\`) || u.EscapedPath() != u.Path {
 		return ""
 	}
@@ -115,10 +118,16 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	name := assetName(r.URL)
 	var contentType string
 	switch path.Ext(name) {
+	case ".js":
+		contentType = "application/javascript; charset=utf-8"
+	case ".css":
+		contentType = "text/css; charset=utf-8"
 	case ".woff2":
 		contentType = "font/woff2"
 	case ".webp":
 		contentType = "image/webp"
+	case ".svg":
+		contentType = "image/svg+xml"
 	default:
 		http.NotFound(w, r)
 		return

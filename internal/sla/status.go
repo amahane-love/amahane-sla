@@ -74,7 +74,7 @@ func BuildResponse(asOf time.Time, project string, components []ComponentInput, 
 		status, checkedAt, reason := EvaluateCurrent(asOf, policy, input.Current)
 		uptime, coverage := ComputeRollingWindows(asOf, policy, input.Observations, input.Epochs, input.Lifecycle, input.Daily)
 		component := ComponentStatus{
-			ID: input.ID, Kind: input.Kind, Name: input.Name, NodeCode: input.NodeCode, NodeState: input.NodeState,
+			ID: input.ID, Project: input.Project, Kind: input.Kind, Name: input.Name, NodeCode: input.NodeCode, NodeState: input.NodeState,
 			Status: status, StatusReason: reason, CheckedAt: checkedAt, Uptime: uptime, Coverage: coverage,
 			Days: make([]DayBand, 0, windowDays),
 		}

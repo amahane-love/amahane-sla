@@ -1,6 +1,8 @@
 /sla-hub
 /sla-probe
 /dist/
+/web/node_modules/
+/web/.vite/
 *.db
 *.db-wal
 *.db-shm

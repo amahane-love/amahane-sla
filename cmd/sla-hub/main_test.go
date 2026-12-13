@@ -12,6 +12,77 @@ import (
 	"github.com/amahane-love/amahane-sla/internal/proto"
 )
 
+func TestAlignedLoopTickerStartingOneSecondAfterBoundary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const offset = 2 * time.Second
+		// The synctest clock starts at midnight UTC.
+		time.Sleep(12*time.Hour + time.Second)
+		want := time.Date(2000, 1, 1, 12, 0, 2, 0, time.UTC)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ticks := make(chan time.Time, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			alignedLoopTicker(ctx, time.Minute, offset, func() { ticks <- time.Now() })
+		}()
+		select {
+		case got := <-ticks:
+			if !got.Equal(want) {
+				t.Fatalf("first tick = %s; want %s", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("first tick did not fire at the current minute's offset")
+		}
+		cancel()
+		<-done
+	})
+}
+
+func TestAlignedLoopTickerStaysOnGrid(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const offset = 2 * time.Second
+		startSlot := time.Now().UTC().Truncate(time.Minute)
+		time.Sleep(17 * time.Second) // The hub starts at an arbitrary point in the slot.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ticks := make(chan time.Time)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var i int
+			alignedLoopTicker(ctx, time.Minute, offset, func() {
+				select {
+				case ticks <- time.Now():
+				case <-ctx.Done():
+					return
+				}
+				i++
+				if i == 2 {
+					// A slow run crosses the next boundary; do not catch up off-grid.
+					time.Sleep(75 * time.Second)
+				} else {
+					time.Sleep(7 * time.Second)
+				}
+			})
+		}()
+		for i, slot := range []int{1, 2, 4, 5} {
+			want := startSlot.Add(time.Duration(slot)*time.Minute + offset)
+			// The timeout also lets a broken loop report a failure rather than deadlock.
+			select {
+			case got := <-ticks:
+				if !got.Equal(want) {
+					t.Errorf("tick %d = %s; want %s", i+1, got, want)
+				}
+			case <-time.After(3 * time.Minute):
+				t.Fatalf("missing tick %d", i+1)
+			}
+		}
+		cancel()
+		<-done
+	})
+}
+
 func TestProbeBatchRotatesPastDeadlineLimitedPrefix(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		targets := make([]config.TargetConfig, 96)

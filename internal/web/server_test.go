@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,6 +23,9 @@ import (
 
 func TestStatusPage(t *testing.T) {
 	h := (&Server{}).Handler()
+	assetRef := regexp.MustCompile(`["'](/assets/[^"']+)["']`)
+	hashedFile := regexp.MustCompile(`^/assets/[^/]+-[a-zA-Z0-9_-]{8}\.(js|css|woff2)$`)
+	cssAssetRef := regexp.MustCompile(`url\(["']?(/assets/[^"')]+)["']?\)`)
 	for _, requestPath := range []string{"/", "/status"} {
 		t.Run(requestPath, func(t *testing.T) {
 			rec := httptest.NewRecorder()
@@ -30,77 +34,81 @@ func TestStatusPage(t *testing.T) {
 				t.Fatalf("GET %s: got %d, want 200", requestPath, rec.Code)
 			}
 			if got := rec.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
-				t.Errorf("Content-Type = %q", got)
+				t.Errorf("Content-Type = %q, want text/html; charset=utf-8", got)
 			}
 			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 				t.Errorf("Cache-Control = %q, want no-store", got)
 			}
 			body := rec.Body.String()
-			for _, want := range []string{
-				"amahane.love", "Comfortaa Variable", "Manrope Variable", `href="/assets/favicon.webp"`,
-				`<header class="topbar">`, `<footer id="footer" class="footer section-pad">`,
-				`href="https://cloud.staging.amahane.love/#top"`, `href="https://cloud.staging.amahane.love/#about"`,
-				`href="https://cloud.staging.amahane.love/#pricing"`, `href="https://cloud.staging.amahane.love/#locations"`,
-				`href="https://cloud.staging.amahane.love/#faq"`, `href="/" data-i18n="navStatus"`,
-				`href="https://cloud.staging.amahane.love/api/auth/id/start?next=%2Faccount%2F"`,
-				`href="https://cloud.staging.amahane.love/account/services/new/"`,
-				`href="https://cloud.staging.amahane.love/legal/offer/"`, `href="https://cloud.staging.amahane.love/legal/privacy/"`,
-				`href="https://cloud.staging.amahane.love/legal/personal-data/"`, `href="#top"`,
-				"SLA Observers", "Точки наблюдения (SLA-кластер)",
-				`<section class="status-group status-observers"`, `<article class="status-row status-observer-row"`,
-				`<div class="status-table">${rows}</div>`, `<div class="status-main status-observer-main">`,
-				`safeState(obs?.status === 'healthy' ? 'ok' : obs?.status)`,
-				`<time datetime="${esc(rawSeen)}">${esc(seen)}</time>`, `${esc(text.lastSeen)}: ${seenMarkup}`,
-				`component.quorumSummary`, `<span class="status-advisory">${esc(summary)}</span>`,
-				`${count} SLA confirmed`, `${count} SLA down`, `Подтвердили ${count} SLA`, `Сбой: ${count} SLA`, `SLA: ${summary}`,
-			} {
-				if !strings.Contains(body, want) {
-					t.Errorf("page is missing %q", want)
+			if !strings.Contains(body, `href="/assets/favicon.webp"`) {
+				t.Error("page does not link the favicon")
+			}
+			found := map[string]bool{}
+			for _, ref := range assetRef.FindAllStringSubmatch(body, -1) {
+				name := ref[1]
+				switch filepath.Ext(name) {
+				case ".js":
+					found[".js"] = hashedFile.MatchString(name)
+					assertStatusAsset(t, h, name, "application/javascript; charset=utf-8")
+				case ".css":
+					found[".css"] = hashedFile.MatchString(name)
+					css := assertStatusAsset(t, h, name, "text/css; charset=utf-8")
+					for _, font := range cssAssetRef.FindAllStringSubmatch(css, -1) {
+						if !hashedFile.MatchString(font[1]) || filepath.Ext(font[1]) != ".woff2" {
+							t.Errorf("expected a hashed font URL, got %s", font[1])
+						}
+						assertStatusAsset(t, h, font[1], "font/woff2")
+						for _, family := range []string{"manrope", "comfortaa"} {
+							for _, subset := range []string{"latin", "cyrillic"} {
+								key := family + "-" + subset
+								if strings.HasPrefix(font[1], "/assets/"+key+"-wght-") {
+									found[key] = true
+								}
+							}
+						}
+					}
+				case ".webp":
+					assertStatusAsset(t, h, name, "image/webp")
+				case ".svg":
+					assertStatusAsset(t, h, name, "image/svg+xml")
+				default:
+					t.Errorf("unexpected asset reference %s", name)
 				}
 			}
-			body = strings.ToLower(body)
-			for _, absent := range []string{
-				"quorum-banner", "quorumFull", "quorumFallback", "Наблюдатели в норме",
-				"obs-card", "status-observer-card", "status-observer-grid", `class="observers"`,
-				"external sla", "External status mirror", "Внешнее зеркало статуса",
-			} {
-				if strings.Contains(body, strings.ToLower(absent)) {
-					t.Errorf("page unexpectedly contains %q", absent)
+			for _, want := range []string{".js", ".css", "manrope-latin", "manrope-cyrillic", "comfortaa-latin", "comfortaa-cyrillic"} {
+				if !found[want] {
+					t.Errorf("page is missing a hashed %s asset", want)
 				}
 			}
 		})
 	}
 }
 
-func TestStatusAssets(t *testing.T) {
-	h := (&Server{}).Handler()
-	for _, asset := range []struct {
-		path        string
-		contentType string
-	}{
-		{"/assets/favicon.webp", "image/webp"},
-		{"/assets/manrope-latin-wght-normal.woff2", "font/woff2"},
-	} {
-		t.Run(asset.path, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, asset.path, nil))
-			if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
-				t.Fatalf("GET %s: got %d and %d bytes, want 200 and a nonempty asset", asset.path, rec.Code, rec.Body.Len())
-			}
-			for key, want := range map[string]string{
-				"Content-Type":           asset.contentType,
-				"Cache-Control":          "public, max-age=31536000, immutable",
-				"X-Content-Type-Options": "nosniff",
-			} {
-				if got := rec.Header().Get(key); got != want {
-					t.Errorf("%s = %q, want %q", key, got, want)
-				}
-			}
-		})
+func assertStatusAsset(t *testing.T, h http.Handler, name, contentType string) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, name, nil))
+	if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+		t.Fatalf("GET %s: got %d and %d bytes, want 200 and a nonempty asset", name, rec.Code, rec.Body.Len())
 	}
+	for key, want := range map[string]string{
+		"Content-Type":           contentType,
+		"Cache-Control":          "public, max-age=31536000, immutable",
+		"X-Content-Type-Options": "nosniff",
+	} {
+		if got := rec.Header().Get(key); got != want {
+			t.Errorf("GET %s: %s = %q, want %q", name, key, got, want)
+		}
+	}
+	return rec.Body.String()
+}
+
+func TestStatusInvalidAssetPaths(t *testing.T) {
+	h := (&Server{}).Handler()
 	for _, missing := range []string{
-		"/assets/", "/assets/missing.woff2", "/assets/missing/", "/assets/../status",
-		"/assets/./favicon.webp", "/assets//favicon.webp", "/assets/%2e%2e/status", "/assets/%66avicon.webp",
+		"/assets/", "/assets/missing.js", "/assets/missing.css", "/assets/missing.woff2", "/assets/missing/",
+		"/assets/../status", "/assets/./favicon.webp", "/assets//favicon.webp", "/assets/%2e%2e/status",
+		"/assets/%66avicon.webp", "/assets/%2ffavicon.webp", "/assets/%5cfavicon.webp", "/assets/.hidden.js",
 	} {
 		t.Run(missing, func(t *testing.T) {
 			rec := httptest.NewRecorder()

@@ -76,7 +76,13 @@ func main() {
 		logger.Warn("startup sla daily rollup failed", "error", err)
 	}
 
-	go loopTicker(ctx, cfg.ProbeInterval, func() {
+	// Keep scheduled probes on the same slot grid on every hub, with a small
+	// margin after the boundary for clock skew and scheduling jitter.
+	var probeOffset time.Duration
+	if cfg.ProbeInterval >= 10*time.Second {
+		probeOffset = 2 * time.Second
+	}
+	go alignedLoopTicker(ctx, cfg.ProbeInterval, probeOffset, func() {
 		runSelfProbe(ctx, cfg, st, runner, srv, logger, &probeStart)
 		evaluateAlerts(ctx, cfg, st, notifier, logger)
 	})
@@ -123,6 +129,27 @@ func loopTicker(ctx context.Context, interval time.Duration, fn func()) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			fn()
+		}
+	}
+}
+
+func alignedLoopTicker(ctx context.Context, interval, offset time.Duration, fn func()) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	for {
+		now := time.Now()
+		next := sla.NormalizeSlot(now.Add(-offset), interval, 0).Add(interval).Add(offset)
+		for !next.After(now) {
+			next = next.Add(interval)
+		}
+		timer := time.NewTimer(time.Until(next))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 			fn()
 		}
 	}

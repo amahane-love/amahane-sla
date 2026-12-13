@@ -1,0 +1,23 @@
+{
+  "name": "amahane-sla-status",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@fontsource-variable/comfortaa": "5.3.0",
+    "@fontsource-variable/manrope": "5.3.0",
+    "lucide-svelte": "1.0.1",
+    "svelte": "5.57.1"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.3.2",
+    "svelte-check": "4.7.6",
+    "typescript": "6.0.3",
+    "vite": "8.3.8"
+  }
+}

@@ -38,18 +38,25 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 	if err != nil {
 		return StatusResponseExt{}, err
 	}
+	expectedDirectCount := countDirectExpectedObservers(expected)
 	mode := "quorum"
-	if fallbackSingle(len(expected), expectedHealthy) {
+	if fallbackSingle(expectedDirectCount, expectedHealthy) {
 		mode = "fallback_single"
 	}
-
-	query := `SELECT component_id, public_id, kind, name, node_code, operator_status, capacity_state, wings_hold, configured FROM components`
+	query := `SELECT component_id, public_id, project, kind, name, node_code, operator_status, capacity_state, wings_hold, configured FROM components`
 	var args []any
-	if strings.TrimSpace(projectName) != "" {
-		query += ` WHERE project = ?`
-		args = append(args, projectName)
+	allProjects := strings.EqualFold(strings.TrimSpace(projectName), "all")
+	if allProjects {
+		projectName = "all"
+		query += ` ORDER BY CASE project WHEN 'main' THEN 0 WHEN 'cloud' THEN 1 ELSE 2 END, project,`
+	} else {
+		if strings.TrimSpace(projectName) != "" {
+			query += ` WHERE project = ?`
+			args = append(args, projectName)
+		}
+		query += ` ORDER BY`
 	}
-	query += ` ORDER BY CASE kind WHEN 'service' THEN 0 ELSE 1 END, name, component_id`
+	query += ` CASE kind WHEN 'service' THEN 0 ELSE 1 END, name, component_id`
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -65,7 +72,7 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 		var c sla.ComponentInput
 		var publicID string
 		var wingsHoldInt, configuredInt int
-		if err := rows.Scan(&c.ID, &publicID, &c.Kind, &c.Name, &c.NodeCode, &c.NodeState, &c.Capacity, &wingsHoldInt, &configuredInt); err != nil {
+		if err := rows.Scan(&c.ID, &publicID, &c.Project, &c.Kind, &c.Name, &c.NodeCode, &c.NodeState, &c.Capacity, &wingsHoldInt, &configuredInt); err != nil {
 			rows.Close()
 			return StatusResponseExt{}, err
 		}
@@ -109,7 +116,7 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 			}
 		}
 
-		latestObs, quorumSummary, err := s.loadLatestQuorumLocked(ctx, c.ID, asOf)
+		latestObs, quorumSummary, err := s.loadLatestQuorumLocked(ctx, c.ID, asOf, expectedDirectCount)
 		if err != nil {
 			return StatusResponseExt{}, err
 		}
@@ -130,11 +137,34 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 		},
 		Components: make([]StatusComponentExt, 0, len(base.Components)),
 	}
+	seenServiceIDs := make(map[string]struct{})
 	for i, comp := range base.Components {
 		internalID := inputs[i].ID
 		meta := metaByID[internalID]
-		if comp.Kind == "service" && meta.publicID != "" {
-			comp.ID = meta.publicID
+		if comp.Kind == "service" {
+			if allProjects {
+				prefix := comp.Project + ":"
+				if meta.publicID != "" && !strings.HasPrefix(meta.publicID, prefix) {
+					comp.ID = prefix + meta.publicID
+				}
+				if _, seen := seenServiceIDs[comp.ID]; seen {
+					comp.ID = internalID
+				}
+				if _, seen := seenServiceIDs[comp.ID]; seen {
+					comp.ID = prefix + internalID
+				}
+				// Public IDs may contain another service's fallback ID as well.
+				fallbackID := comp.ID
+				for suffix := 2; ; suffix++ {
+					if _, seen := seenServiceIDs[comp.ID]; !seen {
+						break
+					}
+					comp.ID = fmt.Sprintf("%s:%d", fallbackID, suffix)
+				}
+				seenServiceIDs[comp.ID] = struct{}{}
+			} else if meta.publicID != "" {
+				comp.ID = meta.publicID
+			}
 		}
 		ext.Components = append(ext.Components, StatusComponentExt{
 			ComponentStatus: comp,
@@ -227,7 +257,17 @@ func loadObserverStatus(ctx context.Context, q observerQuerier, asOf time.Time, 
 	return out, expectedHealthy, nil
 }
 
-func (s *Store) loadLatestQuorumLocked(ctx context.Context, componentID string, asOf time.Time) (*sla.ProbeObservation, string, error) {
+func countDirectExpectedObservers(expected []config.ProbePeer) int {
+	ids := make(map[string]struct{}, len(expected))
+	for _, peer := range expected {
+		if peer.ID != "" && peer.ID != "origin-bridge" {
+			ids[peer.ID] = struct{}{}
+		}
+	}
+	return len(ids)
+}
+
+func (s *Store) loadLatestQuorumLocked(ctx context.Context, componentID string, asOf time.Time, expectedDirectCount int) (*sla.ProbeObservation, string, error) {
 	// Keep showing the last eligible verdict while a newer failure awaits its peer vote.
 	// The normal telemetry staleness limit still applies to that older verdict.
 	// Slots are whole seconds; strip the UTC suffix from variable-precision observation
@@ -235,14 +275,18 @@ func (s *Store) loadLatestQuorumLocked(ctx context.Context, componentID string, 
 	var obs sla.ProbeObservation
 	var slotRaw, obsRaw string
 	var reachInt, latencyMs, obsCount, downVotes, upVotes int
+	var hasDirectSample bool
 	err := s.db.QueryRowContext(ctx, `
-SELECT epoch_id, slot_at, observed_at, source, reachable, latency_ms, error_code, observer_count, down_votes, up_votes
-FROM quorum_observations
+SELECT epoch_id, slot_at, observed_at, source, reachable, latency_ms, error_code, observer_count, down_votes, up_votes,
+       EXISTS (SELECT 1 FROM raw_probe_samples r
+               WHERE r.component_id = q.component_id AND r.slot_at = q.slot_at AND r.source = q.source
+                 AND r.probe_id <> 'origin-bridge')
+FROM quorum_observations q
 WHERE component_id = ? AND slot_at <= ? AND rtrim(observed_at, 'Z') <= ?
   AND (require_down_quorum = 0 OR reachable = 1 OR down_votes >= 2)
 ORDER BY slot_at DESC, rtrim(observed_at, 'Z') DESC LIMIT 1`,
 		componentID, formatTime(asOf.Truncate(time.Second)), strings.TrimSuffix(formatTime(asOf), "Z")).
-		Scan(&obs.EpochID, &slotRaw, &obsRaw, &obs.Source, &reachInt, &latencyMs, &obs.ErrorCode, &obsCount, &downVotes, &upVotes)
+		Scan(&obs.EpochID, &slotRaw, &obsRaw, &obs.Source, &reachInt, &latencyMs, &obs.ErrorCode, &obsCount, &downVotes, &upVotes, &hasDirectSample)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", nil
 	}
@@ -254,9 +298,13 @@ ORDER BY slot_at DESC, rtrim(observed_at, 'Z') DESC LIMIT 1`,
 	obs.ObservedAt, _ = parseTime(obsRaw)
 	obs.Reachable = reachInt == 1
 	obs.Latency = time.Duration(latencyMs) * time.Millisecond
-	summary := fmt.Sprintf("%d/%d ok", upVotes, obsCount)
+	denominator := obsCount
+	if hasDirectSample && expectedDirectCount > 0 {
+		denominator = max(obsCount, expectedDirectCount)
+	}
+	summary := fmt.Sprintf("%d/%d ok", upVotes, denominator)
 	if !obs.Reachable {
-		summary = fmt.Sprintf("%d/%d down", downVotes, obsCount)
+		summary = fmt.Sprintf("%d/%d down", downVotes, denominator)
 	}
 	return &obs, summary, nil
 }
