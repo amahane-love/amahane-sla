@@ -35,18 +35,21 @@ const (
 )
 
 type Policy struct {
-	ServiceInterval    time.Duration
-	NodeInterval       time.Duration
-	ServiceStaleAfter  time.Duration
-	NodeStaleAfter     time.Duration
-	DegradedLatency    time.Duration
-	SettlementGrace    time.Duration
-	MaxClockSkew       time.Duration
-	DayDownDuration    time.Duration
-	DayDownBelowUptime float64
-	MinCoverageRatio   float64
-	StatusWindowDays   int
-	SnapshotTTL        time.Duration
+	ServiceInterval      time.Duration
+	NodeInterval         time.Duration
+	ServiceStaleAfter    time.Duration
+	NodeStaleAfter       time.Duration
+	DegradedLatency      time.Duration
+	SettlementGrace      time.Duration
+	MaxClockSkew         time.Duration
+	DayDownDuration      time.Duration // Deprecated: day bands use proportional thresholds.
+	DayDownBelowUptime   float64
+	DayOKMinUptime       float64
+	DayOKMinHealthyRatio float64
+	DayMaxUnknownRatio   float64
+	MinCoverageRatio     float64
+	StatusWindowDays     int
+	SnapshotTTL          time.Duration
 }
 
 func DefaultPolicy() Policy {
@@ -55,7 +58,8 @@ func DefaultPolicy() Policy {
 		ServiceStaleAfter: 5 * time.Minute, NodeStaleAfter: 30 * time.Minute,
 		DegradedLatency: 2 * time.Second, SettlementGrace: 90 * time.Second,
 		MaxClockSkew: 30 * time.Second, DayDownDuration: 30 * time.Minute,
-		DayDownBelowUptime: 95, MinCoverageRatio: 0.95,
+		DayDownBelowUptime: 95, DayOKMinUptime: 99.9, DayOKMinHealthyRatio: 99, DayMaxUnknownRatio: 0.05,
+		MinCoverageRatio: 0.95,
 		StatusWindowDays: 90, SnapshotTTL: time.Minute,
 	}
 }
@@ -118,6 +122,8 @@ type DayBand struct {
 type ComponentStatus struct {
 	ID           string                     `json:"id,omitempty"`
 	Project      string                     `json:"project,omitempty"`
+	Domain       string                     `json:"domain,omitempty"`
+	Country      string                     `json:"country,omitempty"`
 	Kind         string                     `json:"kind"`
 	Name         string                     `json:"name"`
 	NodeCode     string                     `json:"nodeCode,omitempty"`
@@ -137,7 +143,7 @@ type StatusResponse struct {
 	Components  []ComponentStatus `json:"components"`
 }
 
-// CurrentInput carries the latest probe, not an earlier successful fallback.
+// CurrentInput carries the latest probe for callers without accepted history.
 type CurrentInput struct {
 	OperatorStatus string
 	Configured     bool
@@ -150,6 +156,8 @@ type CurrentInput struct {
 type ComponentInput struct {
 	ID           string
 	Project      string `json:"project,omitempty"`
+	Domain       string `json:"domain,omitempty"`
+	Country      string `json:"country,omitempty"`
 	Kind         string
 	Name         string
 	NodeCode     string

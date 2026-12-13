@@ -6,6 +6,7 @@ import (
 	"net"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,6 +49,8 @@ ALTER TABLE quorum_observations DROP COLUMN require_down_quorum;
 ALTER TABLE components DROP COLUMN bridge_local_at;
 ALTER TABLE components DROP COLUMN bridge_peer_id;
 ALTER TABLE components DROP COLUMN bridge_peer_seq;
+ALTER TABLE components DROP COLUMN domain;
+ALTER TABLE components DROP COLUMN country;
 INSERT INTO components (component_id, kind, name, source_origin, updated_at)
 VALUES ('node:legacy', 'node', 'Legacy', 'bridge', '2026-12-13T12:00:00Z');
 INSERT INTO component_quorum_state (component_id, fail_streak, updated_at) VALUES ('node:legacy', 1, '2026-12-13T12:00:00Z');
@@ -72,6 +75,10 @@ VALUES ('node:legacy', 1, '2026-12-13T12:00:00Z', '2026-12-13T12:00:00Z', 'wings
 	var policy int
 	if err := st.db.QueryRow(`SELECT require_down_quorum FROM quorum_observations WHERE component_id = 'node:legacy'`).Scan(&policy); err != nil || policy != 0 {
 		t.Fatalf("legacy observation policy = %d, err=%v; want 0", policy, err)
+	}
+	var domain, country string
+	if err := st.db.QueryRow(`SELECT domain, country FROM components WHERE component_id = 'node:legacy'`).Scan(&domain, &country); err != nil || domain != "" || country != "" {
+		t.Fatalf("legacy metadata domain=%q country=%q err=%v; want empty defaults", domain, country, err)
 	}
 	assertBridgeVersion(t, st, "node:legacy", "active", time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC), bridgeTargetVersion{})
 }
@@ -153,7 +160,7 @@ func TestQuorumTwoObserversAndFallbackHysteresis(t *testing.T) {
 		t.Fatalf("expected reachable site with public id 'site', got %+v", resp.Components)
 	}
 
-	// Next minute: both sla-1 and sla-2 see down -> status becomes down
+	// Both hubs confirm a failing slot, but one transient failure does not lower the badge.
 	now2 := now.Add(time.Minute)
 	slot2 := now2.Truncate(time.Minute)
 	for _, id := range []string{"sla-1", "sla-2"} {
@@ -168,8 +175,8 @@ func TestQuorumTwoObserversAndFallbackHysteresis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp2.Components[0].Status != sla.StatusDown || resp2.Components[0].QuorumSummary != "2/2 down" {
-		t.Fatalf("expected 2/2 down, got %+v", resp2.Components[0])
+	if resp2.Components[0].Status != sla.StatusOK || resp2.Components[0].QuorumSummary != "2/2 down" {
+		t.Fatalf("expected one confirmed failure to retain healthy badge, got %+v", resp2.Components[0])
 	}
 
 	// Peer sla-2 goes stale -> fallback_single mode requires 2 consecutive fails before alerting
@@ -208,7 +215,7 @@ func TestQuorumTwoObserversAndFallbackHysteresis(t *testing.T) {
 		}
 	}
 
-	// A new failing slot, not another reconciliation tick, triggers the alert.
+	// The second failing slot is degraded; only one degraded slot has been seen by reconciliation.
 	now4 := now3.Add(time.Minute)
 	if err := st.IngestReport(ctx, proto.ProbeReport{
 		ProbeID: "sla-1", Region: "eu-1", SentAt: now4,
@@ -224,14 +231,23 @@ func TestQuorumTwoObserversAndFallbackHysteresis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundAPI := false
-	for _, tr := range tr2 {
-		if tr.ComponentID == "cloud:api" && tr.NewStatus == sla.StatusDown {
-			foundAPI = true
-		}
+	if got := resp4.Components[0]; got.ID != "api" || got.Status != sla.StatusDegraded || len(tr2) != 0 {
+		t.Fatalf("second slot: got %s with alerts %+v; want degraded and no alert yet", got.Status, tr2)
 	}
-	if !foundAPI {
-		t.Fatalf("expected cloud:api alert on 2nd consecutive fail in fallback_single, got %+v", tr2)
+	now5 := now4.Add(time.Minute)
+	if err := st.IngestReport(ctx, proto.ProbeReport{
+		ProbeID: "sla-1", Region: "eu-1", SentAt: now5,
+		Samples: []proto.Sample{{ComponentID: "cloud:api", Kind: "service", Source: sla.SourceService, SlotAt: now5.Truncate(time.Minute), ObservedAt: now5, IntervalSec: 60, ErrorCode: "http_502"}},
+	}, "hub", now5, true); err != nil {
+		t.Fatal(err)
+	}
+	resp5, err := st.BuildStatusResponse(ctx, now5, "cloud", "sla-1", observers, 3*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr3, err := st.ReconcileTransitions(ctx, resp5, now5, time.Minute)
+	if err != nil || len(tr3) != 1 || tr3[0].ComponentID != "cloud:api" || tr3[0].NewStatus != sla.StatusDown {
+		t.Fatalf("third slot: alerts=%+v err=%v; want one down alert for cloud:api", tr3, err)
 	}
 }
 
@@ -243,7 +259,7 @@ func TestPeerSyncAndBridgePreservation(t *testing.T) {
 
 	reachable := true
 	if err := st1.UpsertBridgeNodes(ctx, "cloud", []BridgeNode{{
-		ComponentID: "node:eu-1", Name: "eu-1", NodeCode: "eu-1",
+		ComponentID: "node:eu-1", Name: "eu-1", NodeCode: "eu-1", Country: " de ",
 		OperatorStatus: "active", CapacityState: "open", Configured: true,
 		LastCheckedAt: &now, Reachable: &reachable, LatencyMs: 12,
 	}}, now); err != nil {
@@ -283,7 +299,7 @@ func TestPeerSyncAndBridgePreservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cloudResp.Components) != 1 || cloudResp.Components[0].NodeCode != "eu-1" || cloudResp.Components[0].ID != "" {
+	if len(cloudResp.Components) != 1 || cloudResp.Components[0].NodeCode != "eu-1" || cloudResp.Components[0].Country != "DE" || cloudResp.Components[0].ID != "" {
 		t.Fatalf("expected synced bridge node in cloud project with hidden internal ID, got %+v", cloudResp.Components)
 	}
 
@@ -322,7 +338,7 @@ func TestBuildStatusResponseAllProjects(t *testing.T) {
 	want := []struct{ project, kind, id, nodeCode string }{
 		{"main", "service", "main:site", ""},
 		{"cloud", "service", "cloud:site", ""},
-		{"cloud", "node", "", "eu-1"},
+		{"cloud", "node", "", ""},
 		{"dns", "service", "dns:resolver", ""},
 	}
 	if err != nil || resp.Project != "all" || len(resp.Components) != len(want) {
@@ -471,7 +487,7 @@ func TestDirectBridgeTargetsPeerSyncAndQuorumDuringOriginOutage(t *testing.T) {
 	checkTarget(st2)
 
 	// The origin is now unavailable: no further roster writes, but both hubs keep probing cached targets.
-	for i, want := range []struct{ state, summary string }{{sla.StatusOK, "1/2 ok"}, {sla.StatusDown, "2/2 down"}} {
+	for i, want := range []struct{ state, summary string }{{sla.StatusOK, "1/2 ok"}, {sla.StatusOK, "2/2 down"}} {
 		at := now.Add(time.Duration(i+1) * time.Minute)
 		ingest(st1, observers[0], at, false)
 		ingest(st2, observers[1], at, i == 0)
@@ -613,16 +629,16 @@ func TestQuorumDefersLoneFailureUntilPeerVote(t *testing.T) {
 	vote(peers[1], peerNext, peerNext, false)
 	check(peerNext, sla.StatusOK, "1/2 ok", 0)
 	vote(peers[0], peerNext.Add(5*time.Second), peerNext.Add(20*time.Second), false)
-	check(peerNext.Add(20*time.Second), sla.StatusDown, "2/2 down", 1)
+	check(peerNext.Add(20*time.Second), sla.StatusOK, "2/2 down", 0) // One confirmed failing slot is held as a transient.
 	vote(peers[0], peerNext.Add(time.Minute), peerNext.Add(time.Minute), false)
-	check(peerNext.Add(time.Minute), sla.StatusDown, "2/2 down", 0) // The prior confirmed outage continues.
+	check(peerNext.Add(time.Minute), sla.StatusOK, "2/2 down", 0) // Quorum confirmation is visible while current status keeps the transient spike.
 }
 
 func TestBridgeClosureSyncDuringAsymmetricOriginOutage(t *testing.T) {
 	ctx := context.Background()
 	st1, st2 := openTestStore(t), openTestStore(t)
 	base := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	node := BridgeNode{ComponentID: "node:eu-1", Project: "cloud", Name: "EU-1", NodeCode: "eu-1", Configured: true, ProbeType: "http", ProbeURL: "https://8.8.8.8/health", IntervalSec: 90}
+	node := BridgeNode{ComponentID: "node:eu-1", Project: "cloud", Name: "EU-1", NodeCode: "eu-1", Country: "JP", Configured: true, ProbeType: "http", ProbeURL: "https://8.8.8.8/health", IntervalSec: 90}
 	poll := func(st *Store, at time.Time, nodes ...BridgeNode) {
 		t.Helper()
 		if err := st.UpsertBridgeNodes(ctx, "cloud", nodes, at); err != nil {
@@ -646,7 +662,7 @@ func TestBridgeClosureSyncDuringAsymmetricOriginOutage(t *testing.T) {
 	checkTargets := func(want int, wantURL string) {
 		t.Helper()
 		targets, err := st2.ListBridgeProbeTargets(ctx)
-		if err != nil || len(targets) != want || (want > 0 && targets[0].URL != wantURL) {
+		if err != nil || len(targets) != want || (want > 0 && (targets[0].URL != wantURL || targets[0].Country != "JP")) {
 			t.Fatalf("got targets %+v, %v; want count %d and URL %q", targets, err, want, wantURL)
 		}
 	}
@@ -673,14 +689,14 @@ func TestBridgeClosureSyncDuringAsymmetricOriginOutage(t *testing.T) {
 	apply(recs, cursor, 2)
 	checkTargets(0, "")
 	var tombstone BridgeNode
-	if err := json.Unmarshal([]byte(recs[1].PayloadJSON), &tombstone); err != nil || tombstone.OperatorStatus != "closed" || tombstone.ProbeType != node.ProbeType || tombstone.ProbeURL != node.ProbeURL || tombstone.IntervalSec != node.IntervalSec || tombstone.Configured != node.Configured {
+	if err := json.Unmarshal([]byte(recs[1].PayloadJSON), &tombstone); err != nil || tombstone.OperatorStatus != "closed" || tombstone.Country != "JP" || tombstone.ProbeType != node.ProbeType || tombstone.ProbeURL != node.ProbeURL || tombstone.IntervalSec != node.IntervalSec || tombstone.Configured != node.Configured {
 		t.Fatalf("closure did not preserve direct probe metadata: %+v, err=%v", tombstone, err)
 	}
-	var opStatus, updatedAt, probeType, url string
+	var opStatus, updatedAt, probeType, url, country string
 	var intervalSec int
 	var configured bool
-	if err := st2.db.QueryRow(`SELECT operator_status, updated_at, probe_type, target_url, interval_sec, configured FROM components WHERE component_id = ?`, node.ComponentID).
-		Scan(&opStatus, &updatedAt, &probeType, &url, &intervalSec, &configured); err != nil || opStatus != "closed" || updatedAt != formatTime(closedAt) || probeType != node.ProbeType || url != node.ProbeURL || intervalSec != node.IntervalSec || configured != node.Configured {
+	if err := st2.db.QueryRow(`SELECT operator_status, updated_at, probe_type, target_url, interval_sec, configured, country FROM components WHERE component_id = ?`, node.ComponentID).
+		Scan(&opStatus, &updatedAt, &probeType, &url, &intervalSec, &configured, &country); err != nil || opStatus != "closed" || country != "JP" || updatedAt != formatTime(closedAt) || probeType != node.ProbeType || url != node.ProbeURL || intervalSec != node.IntervalSec || configured != node.Configured {
 		t.Fatalf("synced closure state=%q updated_at=%q probe=%q %q %d configured=%t, err=%v", opStatus, updatedAt, probeType, url, intervalSec, configured, err)
 	}
 	apply(recs[:1], cursor, 0) // Replay an older active version after receiving its closure.
@@ -761,7 +777,7 @@ func TestUnexpectedObserverCannotHideStaleExpectedPeer(t *testing.T) {
 	if resp.Quorum.Mode != "fallback_single" || resp.Quorum.HealthyCount != 1 || resp.Quorum.ObserverCount != 3 {
 		t.Fatalf("expected one healthy configured observer and fallback, got %+v", resp.Quorum)
 	}
-	if len(resp.Components) != 1 || resp.Components[0].Status != sla.StatusDown || resp.Components[0].QuorumSummary != "1/2 down" {
+	if len(resp.Components) != 1 || resp.Components[0].Status != sla.StatusUnknown || resp.Components[0].QuorumSummary != "1/2 down" {
 		t.Fatalf("fallback should use the remaining hub’s vote, got %+v", resp.Components)
 	}
 }
@@ -864,15 +880,15 @@ func TestSlotQuorumSurvivesPeerRecoveryAndBridgeMigration(t *testing.T) {
 				node.ProbeType, node.ProbeURL = "bridge", ""
 				wantSummary = "1/1 down"
 			}
-			assertStatus := func(at time.Time, mode string) StatusComponentExt {
+			assertStatus := func(at time.Time, mode, wantStatus string) StatusComponentExt {
 				t.Helper()
 				resp, err := st.BuildStatusResponse(ctx, at, "cloud", peers[0].ID, peers, time.Minute)
 				if err != nil || resp.Quorum.Mode != mode || len(resp.Components) != 1 {
 					t.Fatalf("unexpected status mode/components at %s: %+v, %v", at, resp, err)
 				}
 				got := resp.Components[0]
-				if got.Status != sla.StatusDown || got.QuorumSummary != wantSummary {
-					t.Fatalf("at %s: status=%q summary=%q; want down, %q", at, got.Status, got.QuorumSummary, wantSummary)
+				if got.Status != wantStatus || got.QuorumSummary != wantSummary {
+					t.Fatalf("at %s: got status=%q summary=%q; want %q, %q", at, got.Status, got.QuorumSummary, wantStatus, wantSummary)
 				}
 				return got
 			}
@@ -897,12 +913,16 @@ func TestSlotQuorumSurvivesPeerRecoveryAndBridgeMigration(t *testing.T) {
 					}}}, "hub", slot, false); err != nil {
 						t.Fatal(err)
 					}
-					assertStatus(slot, "fallback_single")
+					wantStatus := sla.StatusUnknown
+					if i == 1 {
+						wantStatus = sla.StatusDegraded
+					}
+					assertStatus(slot, "fallback_single", wantStatus)
 					resp, err := st.BuildStatusResponse(ctx, slot, "cloud", peers[0].ID, peers, time.Minute)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if alerts, err := st.ReconcileTransitions(ctx, resp, slot, 0); err != nil || len(alerts) != i {
+					if alerts, err := st.ReconcileTransitions(ctx, resp, slot, 0); err != nil || len(alerts) != 0 {
 						t.Fatalf("fallback slot %d alerts = %+v, err=%v", i, alerts, err)
 					}
 				}
@@ -925,7 +945,7 @@ func TestSlotQuorumSurvivesPeerRecoveryAndBridgeMigration(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			comp := assertStatus(asOf, "quorum")
+			comp := assertStatus(asOf, "quorum", sla.StatusDegraded)
 			band := comp.Days[len(comp.Days)-1]
 			coverage := comp.Coverage[sla.Window24h]
 			if band.Uptime == nil || *band.Uptime != 0 || coverage.ObservedSeconds != 120 {
@@ -1512,8 +1532,8 @@ func TestOperatorBrokenAlertRequiresOperatorState(t *testing.T) {
 		if err != nil || resp.Quorum.Mode != "fallback_single" || len(resp.Components) != 1 {
 			t.Fatalf("unexpected status: %+v, %v", resp, err)
 		}
-		if c := resp.Components[0]; c.NodeState != state || c.Status != sla.StatusDown || c.StatusReason != sla.ReasonOperatorBroken {
-			t.Fatalf("expected status down with operator_broken reason and node state %q; got %+v", state, c)
+		if c := resp.Components[0]; c.NodeState != state || (state == "broken" && (c.Status != sla.StatusDown || c.StatusReason != sla.ReasonOperatorBroken)) || (state == "active" && c.Status != sla.StatusUnknown && c.Status != sla.StatusDegraded) {
+			t.Fatalf("unexpected status for node state %q: %+v", state, c)
 		}
 		return resp
 	}
@@ -1546,4 +1566,203 @@ func TestOperatorBrokenAlertRequiresOperatorState(t *testing.T) {
 	}
 	reconcile(broken, at.Sub(base), 1) // The actual operator override alerts even on the same slot.
 	reconcile(broken, at.Sub(base)+time.Second, 0)
+}
+
+func TestCountryDomainMetadataAndAllProjectNodeAggregation(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	start := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	now := start.Add(time.Minute)
+	st.policy.NodeInterval = time.Minute
+	if err := st.UpsertConfigTargets(ctx, "main", []config.TargetConfig{
+		{ComponentID: "main:explicit", Kind: "service", Name: "Explicit", Domain: "ID.Example.invalid/custom", Country: " gb ", URL: "https://private.invalid/api/auth/providers?token=fixture"},
+		{ComponentID: "main:api", Kind: "service", Name: "API", URL: "https://example.invalid:8080/api/auth/providers?token=fixture"},
+		{ComponentID: "main:auth", Kind: "service", Name: "Auth", URL: "https://staging.amahane.love/api/auth/providers?token=fixture"},
+	}, start); err != nil {
+		t.Fatal(err)
+	}
+	up, down := true, false
+	if err := st.UpsertBridgeNodes(ctx, "cloud", []BridgeNode{
+		{ComponentID: "node:us-a", Name: "US A", NodeCode: "us-a", Country: " us ", Configured: true, LastCheckedAt: &start, Reachable: &up},
+		{ComponentID: "node:us-b", Name: "US B", NodeCode: "us-b", Country: "US", OperatorStatus: "maintenance", Configured: true, LastCheckedAt: &now, Reachable: &down},
+		{ComponentID: "node:ca-a", Name: "CA A", NodeCode: "ca-a", Country: "CA", OperatorStatus: "maintenance", Configured: true, LastCheckedAt: &now, Reachable: &down},
+		{ComponentID: "node:other-a", Name: "Other A", NodeCode: "other-a"},
+		{ComponentID: "node:other-b", Name: "Other B", NodeCode: "other-b", Country: "invalid"},
+	}, start); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := st.BuildStatusResponse(ctx, now, "all", "hub", nil, time.Minute)
+	if err != nil || len(resp.Components) != 6 {
+		t.Fatalf("all-project status returned %d rows, err=%v; want three services and three country rows", len(resp.Components), err)
+	}
+	countries := make(map[string]StatusComponentExt)
+	services := make(map[string]StatusComponentExt)
+	for _, c := range resp.Components {
+		if c.Kind == "node" {
+			if c.ID != "" || c.InternalID != "" || c.NodeCode != "" || c.NodeState != "" || c.Capacity != "" || c.QuorumSummary != "" || c.Project != "cloud" || len(c.Days) != 90 {
+				t.Fatalf("invalid public country fields: %+v", c)
+			}
+			countries[c.Country] = c
+		} else {
+			services[c.ID] = c
+		}
+	}
+	if c := countries["US"]; c.Name != "US" || c.Status != sla.StatusOK || c.CheckedAt == nil || !c.CheckedAt.Equal(start) || c.Days[89].State != sla.StatusOK || c.Uptime[sla.Window24h] == nil || *c.Uptime[sla.Window24h] != 100 {
+		t.Fatalf("US aggregate must report the healthy member and exclude maintenance; status=%q checked=%v uptime=%v", c.Status, c.CheckedAt, c.Uptime[sla.Window24h])
+	}
+	if c := countries["CA"]; c.Status != sla.StatusMaintenance || c.StatusReason != sla.ReasonMaintenance || c.CheckedAt == nil || !c.CheckedAt.Equal(now) || c.Days[89].State != sla.StatusMaintenance || c.Uptime[sla.Window24h] != nil {
+		t.Fatalf("CA aggregate must report maintenance; status=%q reason=%q checked=%v", c.Status, c.StatusReason, c.CheckedAt)
+	}
+	if c := countries[""]; c.Name != "Other" || c.Status != sla.StatusUnknown {
+		t.Fatalf("empty/invalid country codes should aggregate into Other, got name=%q status=%q", c.Name, c.Status)
+	}
+	for id, want := range map[string]string{"main:explicit": "ID.Example.invalid/custom", "main:api": "example.invalid/api", "main:auth": "id.staging.amahane.love"} {
+		if s := services[id]; s.Project != "main" || s.Domain != want || s.Name == "" {
+			t.Fatalf("service %q: project=%q, domain=%q; want main, %q", id, s.Project, s.Domain, want)
+		}
+	}
+	var domain, country string
+	if err := st.db.QueryRow(`SELECT domain, country FROM components WHERE component_id = 'main:explicit'`).Scan(&domain, &country); err != nil || domain != "ID.Example.invalid/custom" || country != "GB" {
+		t.Fatalf("metadata persistence: domain=%q country=%q err=%v", domain, country, err)
+	}
+	cloud, err := st.BuildStatusResponse(ctx, now, "cloud", "hub", nil, time.Minute)
+	if err != nil || len(cloud.Components) != 5 {
+		t.Fatalf("cloud status returned %d rows, err=%v; want five individual nodes", len(cloud.Components), err)
+	}
+	for _, c := range cloud.Components {
+		if c.NodeCode == "" || (c.NodeCode == "us-a" && c.Country != "US") {
+			t.Fatalf("node metadata not preserved: code=%q country=%q", c.NodeCode, c.Country)
+		}
+	}
+}
+
+func TestMaintenanceClosesIncidentAndSuppressesQuorumSummary(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	st.policy.NodeInterval = time.Minute
+	const id = "node:test-maintenance"
+	node := BridgeNode{ComponentID: id, Name: "Maintenance test", NodeCode: "test-maintenance", Configured: true}
+	down := false
+	upsert := func(at time.Time, opStatus string, reachable *bool) {
+		t.Helper()
+		node.OperatorStatus, node.LastCheckedAt, node.Reachable = opStatus, &at, reachable
+		if err := st.UpsertBridgeNodes(ctx, "cloud", []BridgeNode{node}, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := func(at time.Time, wantStatus, wantSummary string, wantAlerts int) {
+		t.Helper()
+		resp, err := st.BuildStatusResponse(ctx, at, "cloud", "hub", nil, time.Minute)
+		if err != nil || len(resp.Components) != 1 {
+			t.Fatalf("invalid snapshot at %s: %v", at, err)
+		}
+		if c := resp.Components[0]; c.Status != wantStatus || c.QuorumSummary != wantSummary {
+			t.Fatalf("at %s: status=%q quorum=%q; want %q, %q", at, c.Status, c.QuorumSummary, wantStatus, wantSummary)
+		}
+		alerts, err := st.ReconcileTransitions(ctx, resp, at, 0)
+		if err != nil || len(alerts) != wantAlerts {
+			t.Fatalf("at %s: alerts=%+v err=%v; want %d alerts", at, alerts, err, wantAlerts)
+		}
+	}
+	upsert(base, "broken", &down)
+	snapshot(base, sla.StatusDown, "1/1 down", 1)
+	maintenanceStart := base.Add(time.Minute)
+	upsert(maintenanceStart, sla.StatusMaintenance, &down)
+	snapshot(maintenanceStart, sla.StatusMaintenance, "", 0)
+	upsert(base.Add(2*time.Minute), sla.StatusMaintenance, &down)
+	snapshot(base.Add(2*time.Minute), sla.StatusMaintenance, "", 0)
+	var resolvedAt string
+	if err := st.db.QueryRow(`SELECT resolved_at FROM incidents WHERE component_id = ?`, id).Scan(&resolvedAt); err != nil || resolvedAt != formatTime(maintenanceStart) {
+		t.Fatalf("resolved_at=%q err=%v; want %s", resolvedAt, err, maintenanceStart)
+	}
+	upsert(base.Add(3*time.Minute), "active", nil)
+	snapshot(base.Add(3*time.Minute), sla.StatusUnknown, "", 0)
+	if err := st.RollupDaily(ctx, base.Add(3*time.Minute), 1); err != nil {
+		t.Fatal(err)
+	}
+	var downSec, maintenanceSec, degradedSec int64
+	if err := st.db.QueryRow(`SELECT down_sec, maintenance_sec, degraded_sec FROM sla_daily_v2 WHERE component_id = ?`, id).Scan(&downSec, &maintenanceSec, &degradedSec); err != nil || downSec != 60 || maintenanceSec != 120 || degradedSec != 0 {
+		t.Fatalf("daily down/maintenance/degraded=%d/%d/%d err=%v; want 60/120/0", downSec, maintenanceSec, degradedSec, err)
+	}
+	upsert(base.Add(4*time.Minute), "broken", &down)
+	snapshot(base.Add(4*time.Minute), sla.StatusDown, "1/1 down", 1)
+}
+
+func TestSafePublicDomainAuthAndAPI(t *testing.T) {
+	if got := safePublicDomain("main:auth", "https://id.staging.amahane.love/api/id/providers"); got != "id.staging.amahane.love" {
+		t.Fatalf("auth domain = %q; want id.staging.amahane.love", got)
+	}
+	if got := safePublicDomain("cloud:api", "https://cloud.staging.amahane.love/api/currencies"); got != "cloud.staging.amahane.love/api" {
+		t.Fatalf("API domain = %q; want cloud.staging.amahane.love/api", got)
+	}
+}
+
+func TestSafePublicDomainRejectsNonPublicHosts(t *testing.T) {
+	for _, host := range []string{
+		"127.0.0.1", "10.0.0.1", "192.168.1.20", "::1", "fd00::1", "fe80::1", "8.8.8.8",
+		"localhost", "auth.internal", "svc.local", "svc", "box.lan", "nas.home", "router.arpa", "svc.localdomain", "api.intranet", "db.corp",
+	} {
+		t.Run(host, func(t *testing.T) {
+			targetHost := host
+			if strings.Contains(host, ":") {
+				targetHost = "[" + host + "]"
+			}
+			if got := safePublicDomain("service", "https://"+targetHost+"/health"); got != "" {
+				t.Fatalf("safePublicDomain leaked %q for internal/IP host %q", got, host)
+			}
+		})
+	}
+}
+
+func TestBuildStatusDoesNotExposeInternalTargetURLHost(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	if err := st.UpsertConfigTargets(ctx, "cloud", []config.TargetConfig{{
+		ComponentID: "cloud:private-service", Kind: "service", Name: "Private service", URL: "http://127.0.0.1:8080/health?token=secret-fixture",
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := st.BuildStatusResponse(ctx, now, "cloud", "hub", nil, time.Minute)
+	if err != nil || len(resp.Components) != 1 {
+		t.Fatalf("BuildStatusResponse = %+v, %v", resp, err)
+	}
+	if got := resp.Components[0].Domain; got != "" {
+		t.Fatalf("internal target URL produced public domain %q", got)
+	}
+	encoded, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"127.0.0.1", "secret-fixture", "/health"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("status JSON leaked target URL data %q: %s", forbidden, encoded)
+		}
+	}
+}
+
+func TestCountryHistoryIncludesRecentlyRetiredNodes(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	st.policy.NodeInterval = time.Minute
+	base := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	up, down := true, false
+	active := BridgeNode{ComponentID: "node:active", Country: "DE", Name: "Active", Configured: true, LastCheckedAt: &base, Reachable: &up}
+	retiring := BridgeNode{ComponentID: "node:retiring", Country: "DE", Name: "Retiring", Configured: true, LastCheckedAt: &base, Reachable: &down}
+	if err := st.UpsertBridgeNodes(ctx, "cloud", []BridgeNode{active, retiring}, base); err != nil {
+		t.Fatal(err)
+	}
+	now := base.Add(time.Minute)
+	if err := st.UpsertBridgeNodes(ctx, "cloud", []BridgeNode{active}, now); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := st.BuildStatusResponse(ctx, now, "all", "hub", nil, time.Minute)
+	if err != nil || len(resp.Components) != 1 {
+		t.Fatalf("expected one country row after retirement: %v", err)
+	}
+	c := resp.Components[0]
+	if c.Country != "DE" || c.Status != sla.StatusOK || c.Uptime[sla.Window24h] == nil || *c.Uptime[sla.Window24h] != 50 {
+		t.Fatalf("retired node must affect history but not current status: %q %q, uptime=%v", c.Country, c.Status, c.Uptime[sla.Window24h])
+	}
 }

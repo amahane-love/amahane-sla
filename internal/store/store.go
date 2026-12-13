@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS components (
 	project TEXT NOT NULL DEFAULT 'cloud',
 	kind TEXT NOT NULL CHECK (kind IN ('service', 'node')),
 	name TEXT NOT NULL,
+	domain TEXT NOT NULL DEFAULT '',
+	country TEXT NOT NULL DEFAULT '',
 	node_code TEXT NOT NULL DEFAULT '',
 	operator_status TEXT NOT NULL DEFAULT 'active',
 	capacity_state TEXT NOT NULL DEFAULT '',
@@ -209,6 +211,8 @@ func Open(dbPath string, policy sla.Policy) (*Store, error) {
 	for _, alter := range []string{
 		`ALTER TABLE components ADD COLUMN public_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE components ADD COLUMN project TEXT NOT NULL DEFAULT 'cloud'`,
+		`ALTER TABLE components ADD COLUMN domain TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE components ADD COLUMN country TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE components ADD COLUMN bridge_local_at TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE components ADD COLUMN bridge_peer_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE components ADD COLUMN bridge_peer_seq INTEGER NOT NULL DEFAULT 0`,
@@ -301,7 +305,7 @@ func (s *Store) UpsertConfigTargets(ctx context.Context, defaultProject string, 
 		if pubID == "" {
 			pubID = t.ComponentID
 		}
-		if _, err := upsertComponentTx(ctx, tx, t.ComponentID, pubID, proj, t.Kind, t.Name, t.NodeCode, "active", "", false, true, t.ProbeType, t.URL, t.Address, t.IntervalSec, t.PhaseSec, "config", now, bridgeTargetVersion{}); err != nil {
+		if _, err := upsertComponentTx(ctx, tx, t.ComponentID, pubID, proj, t.Kind, t.Name, t.Domain, t.Country, t.NodeCode, "active", "", false, true, t.ProbeType, t.URL, t.Address, t.IntervalSec, t.PhaseSec, "config", now, bridgeTargetVersion{}); err != nil {
 			return err
 		}
 	}
@@ -311,6 +315,7 @@ func (s *Store) UpsertConfigTargets(ctx context.Context, defaultProject string, 
 type BridgeNode struct {
 	ComponentID    string     `json:"componentId"`
 	Project        string     `json:"project,omitempty"`
+	Country        string     `json:"country,omitempty"`
 	Name           string     `json:"name"`
 	NodeCode       string     `json:"nodeCode"`
 	OperatorStatus string     `json:"operatorStatus"`
@@ -377,7 +382,7 @@ func (s *Store) UpsertBridgeNodes(ctx context.Context, project string, nodes []B
 	}
 	// Close missing bridge nodes without deleting their history, and tell peers about the removal.
 	rows, err := tx.QueryContext(ctx, `
-SELECT component_id, name, node_code, capacity_state, wings_hold, probe_type, target_url, interval_sec, configured FROM components
+SELECT component_id, name, country, node_code, capacity_state, wings_hold, probe_type, target_url, interval_sec, configured FROM components
 WHERE kind = 'node' AND source_origin = 'bridge' AND project = ? AND operator_status <> 'closed'`, project)
 	if err != nil {
 		return err
@@ -385,7 +390,7 @@ WHERE kind = 'node' AND source_origin = 'bridge' AND project = ? AND operator_st
 	var toClose []BridgeNode
 	for rows.Next() {
 		n := BridgeNode{Project: project, OperatorStatus: "closed"}
-		if err := rows.Scan(&n.ComponentID, &n.Name, &n.NodeCode, &n.CapacityState, &n.WingsHold,
+		if err := rows.Scan(&n.ComponentID, &n.Name, &n.Country, &n.NodeCode, &n.CapacityState, &n.WingsHold,
 			&n.ProbeType, &n.ProbeURL, &n.IntervalSec, &n.Configured); err != nil {
 			rows.Close()
 			return err
@@ -425,6 +430,7 @@ func emitBridgeTargetTx(ctx context.Context, tx *sql.Tx, n BridgeNode, at time.T
 }
 
 func (s *Store) setBridgeProbeDefaults(n *BridgeNode) {
+	n.Country = normalizeCountry(n.Country)
 	if n.ProbeType == "" {
 		n.ProbeType = "bridge"
 	}
@@ -447,7 +453,7 @@ type bridgeTargetVersion struct {
 }
 
 func upsertBridgeNodeTx(ctx context.Context, tx *sql.Tx, n BridgeNode, at time.Time, version bridgeTargetVersion) (bool, error) {
-	return upsertComponentTx(ctx, tx, n.ComponentID, "", n.Project, "node", n.Name, n.NodeCode, n.OperatorStatus, n.CapacityState,
+	return upsertComponentTx(ctx, tx, n.ComponentID, "", n.Project, "node", n.Name, "", n.Country, n.NodeCode, n.OperatorStatus, n.CapacityState,
 		n.WingsHold, n.Configured, n.ProbeType, n.ProbeURL, "", n.IntervalSec, 0, "bridge", at, version)
 }
 
@@ -477,7 +483,7 @@ func (s *Store) ListBridgeProbeTargets(ctx context.Context) ([]config.TargetConf
 
 func (s *Store) readBridgeProbeTargets(ctx context.Context) ([]config.TargetConfig, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT component_id, public_id, project, kind, name, node_code, probe_type, target_url, interval_sec, phase_sec
+SELECT component_id, public_id, project, kind, name, domain, country, node_code, probe_type, target_url, interval_sec, phase_sec
 FROM components
 WHERE source_origin = 'bridge' AND probe_type = 'http'
   AND operator_status NOT IN ('closed', 'inactive') AND configured = 1 AND target_url <> ''
@@ -489,7 +495,7 @@ ORDER BY component_id`)
 	var targets []config.TargetConfig
 	for rows.Next() {
 		var t config.TargetConfig
-		if err := rows.Scan(&t.ComponentID, &t.PublicID, &t.Project, &t.Kind, &t.Name, &t.NodeCode,
+		if err := rows.Scan(&t.ComponentID, &t.PublicID, &t.Project, &t.Kind, &t.Name, &t.Domain, &t.Country, &t.NodeCode,
 			&t.ProbeType, &t.URL, &t.IntervalSec, &t.PhaseSec); err != nil {
 			return nil, err
 		}
@@ -498,7 +504,15 @@ ORDER BY component_id`)
 	return targets, rows.Err()
 }
 
-func upsertComponentTx(ctx context.Context, tx *sql.Tx, id, publicID, project, kind, name, nodeCode, opStatus, capacity string, wingsHold, configured bool, probeType, targetURL, addr string, intervalSec, phaseSec int, origin string, at time.Time, version bridgeTargetVersion) (bool, error) {
+func normalizeCountry(raw string) string {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	if len(code) != 2 || code[0] < 'A' || code[0] > 'Z' || code[1] < 'A' || code[1] > 'Z' {
+		return ""
+	}
+	return code
+}
+
+func upsertComponentTx(ctx context.Context, tx *sql.Tx, id, publicID, project, kind, name, domain, country, nodeCode, opStatus, capacity string, wingsHold, configured bool, probeType, targetURL, addr string, intervalSec, phaseSec int, origin string, at time.Time, version bridgeTargetVersion) (bool, error) {
 	if opStatus == "" {
 		opStatus = "active"
 	}
@@ -512,14 +526,16 @@ func upsertComponentTx(ctx context.Context, tx *sql.Tx, id, publicID, project, k
 	if !version.localAt.IsZero() {
 		localAt = formatTime(version.localAt)
 	}
-	res, err := tx.ExecContext(ctx, `
-INSERT INTO components (component_id, public_id, project, kind, name, node_code, operator_status, capacity_state, wings_hold, configured, probe_type, target_url, address, interval_sec, phase_sec, source_origin, updated_at, bridge_local_at, bridge_peer_id, bridge_peer_seq)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	err := tx.QueryRowContext(ctx, `
+INSERT INTO components (component_id, public_id, project, kind, name, domain, country, node_code, operator_status, capacity_state, wings_hold, configured, probe_type, target_url, address, interval_sec, phase_sec, source_origin, updated_at, bridge_local_at, bridge_peer_id, bridge_peer_seq)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(component_id) DO UPDATE SET
 	public_id = CASE WHEN excluded.public_id <> '' THEN excluded.public_id ELSE components.public_id END,
 	project = excluded.project,
 	kind = excluded.kind,
 	name = excluded.name,
+	domain = excluded.domain,
+	country = CASE WHEN excluded.operator_status = 'closed' AND excluded.country = '' THEN components.country ELSE excluded.country END,
 	node_code = CASE WHEN excluded.node_code <> '' THEN excluded.node_code ELSE components.node_code END,
 	operator_status = CASE WHEN excluded.source_origin = 'bridge' OR components.source_origin = 'bridge' THEN excluded.operator_status ELSE components.operator_status END,
 	capacity_state = CASE WHEN excluded.source_origin = 'bridge' OR components.source_origin = 'bridge' THEN excluded.capacity_state ELSE components.capacity_state END,
@@ -535,13 +551,13 @@ ON CONFLICT(component_id) DO UPDATE SET
 	bridge_local_at = CASE WHEN excluded.source_origin = 'bridge' AND excluded.bridge_local_at = '' THEN components.bridge_local_at ELSE excluded.bridge_local_at END,
 	bridge_peer_id = excluded.bridge_peer_id,
 	bridge_peer_seq = excluded.bridge_peer_seq
-WHERE excluded.source_origin <> 'bridge' OR components.source_origin = 'bridge'`,
-		id, publicID, project, kind, name, nodeCode, opStatus, capacity, boolInt(wingsHold), boolInt(configured), probeType, targetURL, addr, intervalSec, phaseSec, origin, formatTime(at), localAt, version.peerID, version.peerSeq)
-	if err != nil {
-		return false, err
+WHERE excluded.source_origin <> 'bridge' OR components.source_origin = 'bridge'
+RETURNING operator_status`,
+		id, publicID, project, kind, name, domain, normalizeCountry(country), nodeCode, opStatus, capacity, boolInt(wingsHold), boolInt(configured), probeType, targetURL, addr, intervalSec, phaseSec, origin, formatTime(at), localAt, version.peerID, version.peerSeq).Scan(&opStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	written, err := res.RowsAffected()
-	if err != nil || written == 0 {
+	if err != nil {
 		return false, err
 	}
 	return true, ensureLifecycleTx(ctx, tx, id, opStatus, at)

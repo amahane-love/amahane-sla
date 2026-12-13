@@ -22,6 +22,8 @@ type TargetConfig struct {
 	ComponentID string `json:"componentId"`
 	PublicID    string `json:"publicId,omitempty"`
 	Project     string `json:"project,omitempty"`
+	Domain      string `json:"domain,omitempty"`
+	Country     string `json:"country,omitempty"`
 	Kind        string `json:"kind"` // service | node
 	Name        string `json:"name"`
 	NodeCode    string `json:"nodeCode,omitempty"`

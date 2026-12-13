@@ -15,7 +15,7 @@
   let fetching = $state(false);
   let statusContent: HTMLElement;
   const controller = new AbortController();
-  const groups = $derived(snapshot ? groupComponents(snapshot, text) : []);
+  const groups = $derived(snapshot ? groupComponents(snapshot, text, language) : []);
   const observers = $derived(keyed(items(snapshot?.quorum?.observers), observer => string(observer?.probeId)));
 
   $effect(() => {

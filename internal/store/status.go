@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -43,7 +45,10 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 	if fallbackSingle(expectedDirectCount, expectedHealthy) {
 		mode = "fallback_single"
 	}
-	query := `SELECT component_id, public_id, project, kind, name, node_code, operator_status, capacity_state, wings_hold, configured FROM components`
+	from24h := asOf.Add(-24 * time.Hour)
+	today := asOf.Truncate(24 * time.Hour)
+	firstDay := today.AddDate(0, 0, -max(90, s.policy.StatusWindowDays))
+	query := `SELECT component_id, public_id, project, kind, name, domain, country, target_url, node_code, operator_status, capacity_state, wings_hold, configured, updated_at FROM components`
 	var args []any
 	allProjects := strings.EqualFold(strings.TrimSpace(projectName), "all")
 	if allProjects {
@@ -62,7 +67,7 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 	if err != nil {
 		return StatusResponseExt{}, err
 	}
-	var inputs []sla.ComponentInput
+	var inputs, retiredNodes []sla.ComponentInput
 	type compMeta struct {
 		publicID      string
 		quorumSummary string
@@ -70,13 +75,22 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 	metaByID := map[string]compMeta{}
 	for rows.Next() {
 		var c sla.ComponentInput
-		var publicID string
+		var publicID, targetURL, updatedAt string
 		var wingsHoldInt, configuredInt int
-		if err := rows.Scan(&c.ID, &publicID, &c.Project, &c.Kind, &c.Name, &c.NodeCode, &c.NodeState, &c.Capacity, &wingsHoldInt, &configuredInt); err != nil {
+		if err := rows.Scan(&c.ID, &publicID, &c.Project, &c.Kind, &c.Name, &c.Domain, &c.Country, &targetURL, &c.NodeCode, &c.NodeState, &c.Capacity, &wingsHoldInt, &configuredInt, &updatedAt); err != nil {
 			rows.Close()
 			return StatusResponseExt{}, err
 		}
+		if c.Kind == "service" && c.Domain == "" {
+			c.Domain = safePublicDomain(c.ID, targetURL)
+		}
+		c.Country = normalizeCountry(c.Country)
 		if c.NodeState == "closed" || c.NodeState == "inactive" {
+			// A retired node is not currently displayed, but can contribute
+			// history to a country that still has active members.
+			if allProjects && c.Kind == "node" && strings.TrimSuffix(updatedAt, "Z") >= strings.TrimSuffix(formatTime(firstDay), "Z") {
+				retiredNodes = append(retiredNodes, c)
+			}
 			continue
 		}
 		c.Current.OperatorStatus = c.NodeState
@@ -90,15 +104,9 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 		return StatusResponseExt{}, err
 	}
 
-	from24h := asOf.Add(-24 * time.Hour)
-	today := asOf.Truncate(24 * time.Hour)
-	firstDay := today.AddDate(0, 0, -max(90, s.policy.StatusWindowDays))
-
-	for i := range inputs {
-		c := &inputs[i]
-		meta := metaByID[c.ID]
+	loadHistory := func(c *sla.ComponentInput) error {
 		if err := s.loadComponentDataLocked(ctx, c, from24h, firstDay, asOf); err != nil {
-			return StatusResponseExt{}, err
+			return err
 		}
 		// Keep today's partial day band live even before the periodic rollup runs.
 		todayRec := sla.FoldDay(today, asOf, s.policy, c.Epochs, c.Observations, c.Lifecycle)
@@ -116,6 +124,14 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 			}
 		}
 
+		return nil
+	}
+	for i := range inputs {
+		c := &inputs[i]
+		meta := metaByID[c.ID]
+		if err := loadHistory(c); err != nil {
+			return StatusResponseExt{}, err
+		}
 		latestObs, quorumSummary, err := s.loadLatestQuorumLocked(ctx, c.ID, asOf, expectedDirectCount)
 		if err != nil {
 			return StatusResponseExt{}, err
@@ -141,6 +157,9 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 	for i, comp := range base.Components {
 		internalID := inputs[i].ID
 		meta := metaByID[internalID]
+		if comp.Status == sla.StatusMaintenance || (comp.Status == sla.StatusUnknown && comp.StatusReason == sla.ReasonTelemetryStale) {
+			meta.quorumSummary = ""
+		}
 		if comp.Kind == "service" {
 			if allProjects {
 				prefix := comp.Project + ":"
@@ -173,7 +192,59 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 			QuorumSummary:   meta.quorumSummary,
 		})
 	}
+	if allProjects {
+		liveCountries := make(map[string]bool)
+		for _, c := range inputs {
+			if c.Kind == "node" {
+				liveCountries[c.Country] = true
+			}
+		}
+		for _, c := range retiredNodes {
+			if liveCountries[c.Country] {
+				if err := loadHistory(&c); err != nil {
+					return StatusResponseExt{}, err
+				}
+				inputs = append(inputs, c)
+			}
+		}
+		ext.Components = aggregateCountryNodes(asOf, ext.Components, inputs, s.policy)
+	}
 	return ext, nil
+}
+
+func safePublicDomain(componentID, raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return ""
+	}
+	domain := strings.ToLower(u.Hostname())
+	host := strings.TrimSuffix(domain, ".")
+	if _, err := netip.ParseAddr(host); err == nil || !strings.Contains(host, ".") {
+		return ""
+	}
+	for _, suffix := range []string{".localhost", ".local", ".internal", ".lan", ".home", ".arpa", ".localdomain", ".intranet", ".corp"} {
+		if strings.HasSuffix(host, suffix) {
+			return ""
+		}
+	}
+	if host == "localhost" {
+		return ""
+	}
+	if componentID == "main:auth" || componentID == "auth" {
+		switch strings.TrimSuffix(domain, ".") {
+		case "amahane.love", "www.amahane.love":
+			return "id.amahane.love"
+		case "staging.amahane.love", "www.staging.amahane.love":
+			return "id.staging.amahane.love"
+		default:
+			return domain
+		}
+	}
+	isAPI := componentID == "api" || strings.HasSuffix(componentID, ":api")
+	if isAPI && (strings.HasPrefix(u.Path, "/api/") || u.Path == "/api") {
+		domain += "/api"
+	}
+	return domain
 }
 
 func fallbackSingle(expectedCount, expectedHealthy int) bool {
@@ -284,7 +355,7 @@ SELECT epoch_id, slot_at, observed_at, source, reachable, latency_ms, error_code
 FROM quorum_observations q
 WHERE component_id = ? AND slot_at <= ? AND rtrim(observed_at, 'Z') <= ?
   AND (require_down_quorum = 0 OR reachable = 1 OR down_votes >= 2)
-ORDER BY slot_at DESC, rtrim(observed_at, 'Z') DESC LIMIT 1`,
+ORDER BY rtrim(observed_at, 'Z') DESC, slot_at DESC LIMIT 1`,
 		componentID, formatTime(asOf.Truncate(time.Second)), strings.TrimSuffix(formatTime(asOf), "Z")).
 		Scan(&obs.EpochID, &slotRaw, &obsRaw, &obs.Source, &reachInt, &latencyMs, &obs.ErrorCode, &obsCount, &downVotes, &upVotes, &hasDirectSample)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -707,6 +778,10 @@ func (s *Store) ReconcileTransitions(ctx context.Context, resp StatusResponseExt
 	var alerts []StateTransition
 
 	for i, comp := range resp.Components {
+		// Country rows are a public projection, not alert/incident subjects.
+		if resp.Project == "all" && comp.Kind == "node" && comp.InternalID == "" && comp.NodeCode == "" {
+			continue
+		}
 		compID := comp.InternalID
 		if compID == "" {
 			compID = comp.ID
@@ -730,6 +805,15 @@ func (s *Store) ReconcileTransitions(ctx context.Context, resp StatusResponseExt
 		prevBad := prevStatus == sla.StatusDown || prevStatus == sla.StatusDegraded
 		lastSlot, _ := parseTime(lastSlotRaw)
 		operatorBroken := comp.NodeState == "broken"
+		if comp.Status == sla.StatusMaintenance {
+			if prevStatus != sla.StatusMaintenance {
+				if _, err := s.db.ExecContext(ctx, `UPDATE incidents SET resolved_at = ? WHERE component_id = ? AND resolved_at IS NULL`, formatTime(now), compID); err != nil {
+					return nil, err
+				}
+			}
+			// Do not send a phantom recovery or suppress a new incident after maintenance.
+			lastAlertStatus, lastAlertRaw, lastSlotRaw = "", sql.NullString{}, ""
+		}
 		if operatorBroken || comp.CheckedAt == nil || comp.LatestProbe == nil || comp.Status == sla.StatusMaintenance {
 			// Operator overrides or stale telemetry are not additional probe slots.
 			failStreak, passStreak = 0, 0
@@ -806,4 +890,82 @@ ON CONFLICT(component_id) DO UPDATE SET
 		}
 	}
 	return alerts, nil
+}
+
+func aggregateCountryNodes(asOf time.Time, components []StatusComponentExt, inputs []sla.ComponentInput, policy sla.Policy) []StatusComponentExt {
+	historyByCountry := make(map[string][]sla.ComponentInput)
+	for _, in := range inputs {
+		if in.Kind == "node" {
+			historyByCountry[in.Country] = append(historyByCountry[in.Country], in)
+		}
+	}
+	groups := map[string][]StatusComponentExt{}
+	for _, c := range components {
+		if c.Kind == "node" {
+			groups[c.Country] = append(groups[c.Country], c)
+		}
+	}
+	seen := map[string]bool{}
+	out := make([]StatusComponentExt, 0, len(components))
+	for _, c := range components {
+		if c.Kind != "node" {
+			out = append(out, c)
+			continue
+		}
+		country := c.Country
+		if seen[country] {
+			continue
+		}
+		seen[country] = true
+		members := groups[country]
+		agg := StatusComponentExt{ComponentStatus: sla.ComponentStatus{Kind: "node", Project: members[0].Project, Country: country, Name: country}}
+		if country == "" {
+			agg.Name = "Other"
+		}
+		active := make([]StatusComponentExt, 0, len(members))
+		for _, n := range members {
+			if n.Status != sla.StatusMaintenance {
+				active = append(active, n)
+			}
+		}
+		checked := members
+		if len(active) > 0 {
+			checked = active
+		}
+		for _, n := range checked {
+			if n.CheckedAt != nil && (agg.CheckedAt == nil || n.CheckedAt.After(*agg.CheckedAt)) {
+				t := *n.CheckedAt
+				agg.CheckedAt = &t
+			}
+		}
+		if len(active) == 0 {
+			agg.Status = sla.StatusMaintenance
+			agg.StatusReason = sla.ReasonMaintenance
+		} else {
+			down, degraded, unknown := 0, 0, 0
+			for _, n := range active {
+				switch n.Status {
+				case sla.StatusDown:
+					down++
+				case sla.StatusDegraded:
+					degraded++
+				case sla.StatusUnknown:
+					unknown++
+				}
+			}
+			switch {
+			case down == len(active):
+				agg.Status = sla.StatusDown
+			case down > 0 || degraded > 0:
+				agg.Status = sla.StatusDegraded
+			case unknown > 0:
+				agg.Status = sla.StatusUnknown
+			default:
+				agg.Status = sla.StatusOK
+			}
+		}
+		agg.Uptime, agg.Coverage, agg.Days = sla.ComputeGroupHistory(asOf, policy, historyByCountry[country])
+		out = append(out, agg)
+	}
+	return out
 }

@@ -8,6 +8,7 @@
   const known = $derived(days.filter(({ value }) => isOverallState(value?.state)).length);
   const total = $derived(days.length || 90);
   const complete = $derived(days.length > 0 && known === days.length);
+  const domain = $derived(string(component.domain));
   const code = $derived(string(component.nodeCode));
   const capacity = $derived(component.capacity ?? (component.nodeState === 'overloaded' ? 'full' : ''));
   const advisory = $derived(capacity === 'full' ? text.full : capacity === 'open' ? text.open : '');
@@ -16,7 +17,10 @@
 
 <article class="status-row" data-state={state} data-row-key={rowKey}>
   <div class="status-id">
-    <h3>{string(component.name)}</h3>
+    <div class="status-name-row">
+      <h3>{string(component.name)}</h3>
+      {#if domain}<span class="status-domain">{domain}</span>{/if}
+    </div>
     {#if code || advisory || summary}
       <div class="status-node-meta">
         {#if code}<small class="status-meta">{code}</small>{/if}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -285,8 +286,20 @@ func alertProjects(cfg config.HubConfig) []string {
 
 func evaluateAlerts(ctx context.Context, cfg config.HubConfig, st *store.Store, notifier *notify.Notifier, logger *slog.Logger) {
 	now := time.Now().UTC()
-	for _, project := range alertProjects(cfg) {
-		resp, err := st.BuildStatusResponse(ctx, now, project, cfg.HubID, cfg.ExpectedObservers, cfg.PeerStaleAfter)
+	projects := alertProjects(cfg)
+	for _, project := range projects {
+		if strings.EqualFold(strings.TrimSpace(project), "all") {
+			// One unfiltered component snapshot covers all projects.
+			projects = []string{"all"}
+			break
+		}
+	}
+	for _, project := range projects {
+		scope := project
+		if project == "all" {
+			scope = "" // An unfiltered internal read retains individual nodes for alerting.
+		}
+		resp, err := st.BuildStatusResponse(ctx, now, scope, cfg.HubID, cfg.ExpectedObservers, cfg.PeerStaleAfter)
 		if err != nil {
 			logger.Warn("alert status build failed", "project", project, "error", err)
 			continue

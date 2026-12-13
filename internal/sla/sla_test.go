@@ -902,10 +902,16 @@ func TestDayBandFromRecord(t *testing.T) {
 			wantUptime: floatPtr(100),
 		},
 		{
-			name:       "thirty minutes down is a down day",
+			name:       "thirty minutes down is a degraded day",
 			rec:        DailyRecord{Day: referenceDay, ExpectedSec: daySeconds, ObservedSec: daySeconds, OKSec: daySeconds - halfHourSecs, DownSec: halfHourSecs},
-			wantState:  StatusDown,
+			wantState:  StatusDegraded,
 			wantUptime: floatPtr(float64(daySeconds-halfHourSecs) / float64(daySeconds) * 100),
+		},
+		{
+			name:       "forty minutes down stays degraded",
+			rec:        DailyRecord{Day: referenceDay, ExpectedSec: daySeconds, ObservedSec: daySeconds, OKSec: daySeconds - 2400, DownSec: 2400},
+			wantState:  StatusDegraded,
+			wantUptime: floatPtr(float64(daySeconds-2400) / float64(daySeconds) * 100),
 		},
 		{
 			name:       "just under thirty minutes stays degraded",
@@ -926,9 +932,9 @@ func TestDayBandFromRecord(t *testing.T) {
 			wantUptime: floatPtr(95),
 		},
 		{
-			name:       "unknown seconds degrade the day",
+			name:       "small unknown fraction is tolerated",
 			rec:        DailyRecord{Day: referenceDay, ExpectedSec: daySeconds, ObservedSec: daySeconds - 600, OKSec: daySeconds - 600, UnknownSec: 600},
-			wantState:  StatusDegraded,
+			wantState:  StatusOK,
 			wantUptime: floatPtr(100),
 		},
 		{
@@ -1810,5 +1816,139 @@ func TestBuildResponseWindowAndDeterminism(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	} else if !strings.Contains(string(payload), `"components":[]`) {
 		t.Fatalf("empty payload = %s; want an empty components array", payload)
+	}
+}
+
+func TestEvaluateCurrentWithHistoryHysteresis(t *testing.T) {
+	policy := DefaultPolicy()
+	asOf := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	input := CurrentInput{Configured: true}
+	probe := func(minutesAgo int, reachable bool, latency time.Duration) ProbeObservation {
+		at := asOf.Add(-time.Duration(minutesAgo) * time.Minute)
+		return ProbeObservation{ComponentID: "svc", SlotAt: at, ObservedAt: at, Source: SourceService, Reachable: reachable, Latency: latency, ErrorCode: func() string {
+			if reachable {
+				return ""
+			}
+			return "probe_failed"
+		}()}
+	}
+	cases := []struct {
+		name    string
+		history []ProbeObservation
+		want    string
+	}{
+		{"single transient failure after healthy", []ProbeObservation{probe(1, true, 0), probe(0, false, 0)}, StatusOK},
+		{"single transient slow probe after healthy", []ProbeObservation{probe(0, true, policy.DegradedLatency), probe(1, true, 0)}, StatusOK},
+		{"two slow probes are degraded", []ProbeObservation{probe(0, true, policy.DegradedLatency), probe(1, true, policy.DegradedLatency)}, StatusDegraded},
+		{"one healthy slot after an initially slow slot", []ProbeObservation{probe(0, true, 0), probe(1, true, policy.DegradedLatency)}, StatusDegraded},
+		{"two healthy slots after slow slots recover", []ProbeObservation{probe(0, true, 0), probe(1, true, 0), probe(2, true, policy.DegradedLatency), probe(3, true, policy.DegradedLatency)}, StatusOK},
+		{"duplicate and future slots do not confirm a failure", []ProbeObservation{probe(0, false, 0), probe(0, false, 0), probe(-1, false, 0), probe(1, true, 0)}, StatusOK},
+		{"stale service telemetry", []ProbeObservation{probe(6, true, 0)}, StatusUnknown},
+		{"one lone failure waits", []ProbeObservation{probe(0, false, 0)}, StatusUnknown},
+		{"two failures are degraded", []ProbeObservation{probe(0, false, 0), probe(1, false, 0)}, StatusDegraded},
+		{"three failures are down", []ProbeObservation{probe(0, false, 0), probe(1, false, 0), probe(2, false, 0)}, StatusDown},
+		{"one healthy probe is recovery degraded", []ProbeObservation{probe(0, true, 0), probe(1, false, 0), probe(2, false, 0), probe(3, false, 0)}, StatusDegraded},
+		{"two healthy probes recover", []ProbeObservation{probe(0, true, 0), probe(1, true, 0), probe(2, false, 0), probe(3, false, 0), probe(4, false, 0)}, StatusOK},
+		{"flapping stays degraded", []ProbeObservation{probe(0, true, 0), probe(1, true, 0), probe(2, false, 0), probe(3, true, 0), probe(4, true, policy.DegradedLatency)}, StatusDegraded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, _ := EvaluateCurrentWithHistory(asOf, policy, input, tc.history)
+			if got != tc.want {
+				t.Fatalf("status=%q; want %q", got, tc.want)
+			}
+		})
+	}
+	if got, _, _ := EvaluateCurrent(asOf, policy, CurrentInput{Configured: true, Probe: func() *ProbeObservation { o := probe(0, false, 0); return &o }()}); got != StatusDown {
+		t.Fatalf("single probe API status=%q; want down", got)
+	}
+}
+
+func TestDayBandAllowsShortBlip(t *testing.T) {
+	r := DailyRecord{Day: referenceDay, ExpectedSec: daySeconds, ObservedSec: daySeconds, OKSec: daySeconds - 60, DownSec: 60}
+	if got := DayBandFromRecord(r, DefaultPolicy()).State; got != StatusOK {
+		t.Fatalf("60s outage band=%q; want ok", got)
+	}
+}
+
+func TestGroupHistoryWeightedCoverageExcludesMaintenance(t *testing.T) {
+	policy := DefaultPolicy()
+	policy.MinCoverageRatio = 0.97
+	asOf := referenceDay.Add(utcDay)
+	newNode := func(id string, epochID int64) ComponentInput {
+		epochs := []CadenceEpoch{newEpoch(id, epochID, referenceDay, time.Hour, 0, nil)}
+		return ComponentInput{ID: id, Epochs: epochs, Observations: acceptAllSlots(epochs, referenceDay, asOf, nil),
+			Lifecycle: []LifecycleInterval{newLifecycle(id, "active", referenceDay, nil)}}
+	}
+	first := newNode("node:first", 1)
+	second := newNode("node:second", 2)
+	second.Observations = second.Observations[1:] // 23/24 observed: below the per-node coverage threshold.
+	second.Observations[0].Reachable = false
+	maintenance := ComponentInput{ID: "node:maintenance", Lifecycle: []LifecycleInterval{newLifecycle("node:maintenance", StatusMaintenance, referenceDay, nil)}}
+	for _, c := range []*ComponentInput{&first, &second, &maintenance} {
+		c.Daily = []DailyRecord{FoldDay(referenceDay, asOf, policy, c.Epochs, c.Observations, c.Lifecycle)}
+	}
+	values, coverage, bands := ComputeGroupHistory(asOf, policy, []ComponentInput{first, second, maintenance})
+	if cov := coverage[Window24h]; cov.Insufficient || cov.ExpectedSeconds != 48*3600 || cov.ObservedSeconds != 47*3600 {
+		t.Fatalf("group coverage = %+v; want 47 / 48 hours", cov)
+	}
+	requireUptime(t, Window24h, values[Window24h], 100*46.0/47.0)
+	if len(bands) != 90 || bands[len(bands)-2].State != StatusDegraded {
+		t.Fatalf("expected 90 days with a degraded pooled band for yesterday")
+	}
+	_, allMaintenance, maintenanceBands := ComputeGroupHistory(asOf, policy, []ComponentInput{maintenance})
+	if allMaintenance[Window24h].ExpectedSeconds != 0 || maintenanceBands[len(maintenanceBands)-2].State != StatusMaintenance {
+		t.Fatalf("all-maintenance history was counted as eligible or lost")
+	}
+	second.Epochs[0].StartedAt = second.Epochs[0].StartedAt.Add(time.Hour)
+	values, coverage, _ = ComputeGroupHistory(asOf, policy, []ComponentInput{first, second})
+	if !coverage[Window24h].Insufficient || values[Window24h] != nil {
+		t.Fatal("missing an hour of cadence on one node must make 24h history incomplete")
+	}
+}
+
+func TestGroupHistoryCompletenessWithNewAndMissingNodes(t *testing.T) {
+	policy := DefaultPolicy()
+	asOf := referenceDay.Add(12 * time.Hour)
+	older := ComponentInput{ID: "node:older", Daily: dailyHistory("node:older", referenceDay, 90, nil),
+		Lifecycle: []LifecycleInterval{newLifecycle("node:older", "active", referenceDay.AddDate(0, 0, -90), nil)}}
+	newer := ComponentInput{ID: "node:newer", Lifecycle: []LifecycleInterval{newLifecycle("node:newer", "active", asOf.Add(-time.Hour), nil)}}
+	values, coverage, _ := ComputeGroupHistory(asOf, policy, []ComponentInput{older, newer})
+	for _, w := range []string{Window7d, Window30d, Window90d} {
+		if coverage[w].Insufficient {
+			t.Fatalf("new node incorrectly breaks %s completeness: %+v", w, coverage[w])
+		}
+		requireUptime(t, w, values[w], 100)
+	}
+	newer.Lifecycle[0].StartedAt = referenceDay.Add(-time.Hour)
+	values, coverage, _ = ComputeGroupHistory(asOf, policy, []ComponentInput{older, newer})
+	if !coverage[Window7d].Insufficient || values[Window7d] != nil || coverage[Window7d].ObservedSeconds != 7*daySeconds {
+		t.Fatalf("missing a record for a node that was present: %+v", coverage[Window7d])
+	}
+	newer.Daily = []DailyRecord{{ComponentID: newer.ID, Day: referenceDay.Add(-utcDay), ExpectedSec: 3600, MaintenanceSec: 3600, Provenance: ProvenanceV2}}
+	values, coverage, _ = ComputeGroupHistory(asOf, policy, []ComponentInput{older, newer})
+	requireUptime(t, Window7d, values[Window7d], 100)
+	if coverage[Window7d].ExpectedSeconds != 7*daySeconds {
+		t.Fatalf("maintenance seconds entered group coverage: %+v", coverage[Window7d])
+	}
+	older.Daily = older.Daily[1:]
+	values, coverage, _ = ComputeGroupHistory(asOf, policy, []ComponentInput{older, newer})
+	if !coverage[Window90d].Insufficient || values[Window90d] != nil {
+		t.Fatal("an absent country-day should not produce 90d uptime")
+	}
+}
+
+func TestFailedProbeDuringMaintenanceDoesNotSpillIntoActiveTime(t *testing.T) {
+	day := referenceDay
+	epochs := []CadenceEpoch{newEpoch(testComponent, 1, day, time.Hour, 0, nil)}
+	obs := acceptAllSlots(epochs, day, day.Add(utcDay), func(i int, o *ProbeObservation) {
+		if i == 0 {
+			o.Reachable = false
+		}
+	})
+	lifecycle := []LifecycleInterval{newLifecycle(testComponent, StatusMaintenance, day, tsPtr(day.Add(30*time.Minute)))}
+	r := FoldDay(day, day.Add(utcDay), DefaultPolicy(), epochs, obs, lifecycle)
+	if r.DownSec != 0 || r.DegradedSec != 0 || r.MaintenanceSec != 1800 || r.UnknownSec != 1800 {
+		t.Fatalf("unexpected boundary buckets: %+v", r)
 	}
 }

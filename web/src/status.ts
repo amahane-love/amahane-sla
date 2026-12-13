@@ -14,6 +14,8 @@ export type Component = {
   kind?: string;
   name?: string;
   nodeCode?: string;
+  country?: string;
+  domain?: string;
   nodeState?: string;
   capacity?: string;
   status?: string;
@@ -81,29 +83,44 @@ export function keyed<T>(values: T[], identity: (value: T) => string) {
   });
 }
 
-export function groupComponents(snapshot: Snapshot, text: Copy) {
+export function formatCountry(country: unknown, language: Language, otherLocations: string) {
+  const code = string(country).trim().toUpperCase();
+  if (!code) return otherLocations;
+  if (!/^[A-Z]{2}$/.test(code)) return code;
+  try {
+    const displayNames = new Intl.DisplayNames([language], { type: 'region' });
+    const name = displayNames.of(code);
+    return name && name.toUpperCase() !== code ? `${name} (${code})` : code;
+  } catch {
+    return code;
+  }
+}
+
+export function groupComponents(snapshot: Snapshot, text: Copy, language: Language) {
   const components = snapshot.components.filter((component): component is Component => !!component && typeof component === 'object');
   const projectOf = (component: Component) => string(component.project) || (snapshot.project === 'all' ? '' : string(snapshot.project));
   const split = snapshot.project === 'all' || new Set(components.map(projectOf).filter(Boolean)).size > 1;
-  const groups = new Map<string, { key: string; project: string; kind: string; components: Component[] }>();
+  const groups = new Map<string, { key: string; project: string; kind: string; country: string; components: Component[] }>();
   for (const component of components) {
     const project = split ? projectOf(component) : '';
     const kind = string(component.kind);
-    const key = JSON.stringify([project, kind]);
+    const country = kind === 'node' ? string(component.country).trim().toUpperCase() : '';
+    const key = JSON.stringify([project, kind, country]);
     const group = groups.get(key);
     if (group) group.components.push(component);
-    else groups.set(key, { key, project, kind, components: [component] });
+    else groups.set(key, { key, project, kind, country, components: [component] });
   }
   const projectRank = (project: string) => project === 'main' ? 0 : project === 'cloud' ? 1 : 2;
   const rank = (kind: string) => kind === 'service' ? 0 : kind === 'node' ? 1 : 2;
   const projectLabel = (project: string) => project === 'main' ? 'amahane.love'
     : project === 'cloud' ? 'amahane cloud' : project || text.otherProject;
   const kindLabel = (kind: string) => kind === 'service' || kind === 'node' ? text.groups[kind] : kind || text.otherKind;
+  const countryLabel = (country: string) => formatCountry(country, language, text.otherLocations);
   return [...groups.values()]
-    .sort((a, b) => projectRank(a.project) - projectRank(b.project) || a.project.localeCompare(b.project) || rank(a.kind) - rank(b.kind) || a.kind.localeCompare(b.kind))
-    .map(({ key, project, kind, components }) => ({
+    .sort((a, b) => projectRank(a.project) - projectRank(b.project) || a.project.localeCompare(b.project) || rank(a.kind) - rank(b.kind) || a.kind.localeCompare(b.kind) || countryLabel(a.country).localeCompare(countryLabel(b.country), language))
+    .map(({ key, project, kind, country, components }) => ({
       key,
-      title: split ? `${projectLabel(project)} · ${kindLabel(kind)}` : kindLabel(kind),
-      rows: keyed(components, component => JSON.stringify([projectOf(component), component.id || component.nodeCode || component.name])),
+      title: `${split ? `${projectLabel(project)} · ` : ''}${kindLabel(kind)}${kind === 'node' ? ` · ${countryLabel(country)}` : ''}`,
+      rows: keyed(kind === 'node' ? components.sort((a, b) => string(a.name || a.nodeCode).localeCompare(string(b.name || b.nodeCode), language) || string(a.nodeCode).localeCompare(string(b.nodeCode), language)) : components, component => JSON.stringify([projectOf(component), component.id || component.nodeCode || component.name])),
     }));
 }

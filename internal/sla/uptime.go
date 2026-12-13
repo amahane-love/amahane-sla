@@ -43,11 +43,13 @@ func DayBandFromRecord(rec DailyRecord, policy Policy) DayBand {
 		return band
 	}
 	uptime := float64(rec.OKSec+rec.DegradedSec) / float64(rec.ObservedSec) * 100
+	healthyRatio := float64(rec.OKSec) / float64(rec.ObservedSec) * 100
 	band.Uptime = &uptime
+	unknownRatio := float64(rec.UnknownSec) / float64(max(1, rec.ExpectedSec-rec.MaintenanceSec))
 	switch {
-	case rec.DownSec >= seconds(policy.DayDownDuration) || uptime < policy.DayDownBelowUptime:
+	case uptime < policy.DayDownBelowUptime:
 		band.State = StatusDown
-	case rec.DownSec > 0 || rec.DegradedSec > 0 || rec.UnknownSec > 0:
+	case uptime < policy.DayOKMinUptime || healthyRatio < policy.DayOKMinHealthyRatio || unknownRatio > policy.DayMaxUnknownRatio:
 		band.State = StatusDegraded
 	default:
 		band.State = StatusOK
@@ -61,16 +63,7 @@ func ComputeRollingWindows(asOf time.Time, policy Policy, obs24h []ProbeObservat
 	values := make(map[string]*float64, 4)
 	coverage := make(map[string]CoverageSummary, 4)
 	set := func(window string, eligible, observed, up time.Duration, complete bool) {
-		summary := CoverageSummary{ObservedSeconds: seconds(observed), ExpectedSeconds: seconds(eligible)}
-		if eligible > 0 {
-			summary.Ratio = float64(observed) / float64(eligible)
-		}
-		summary.Insufficient = !complete || eligible <= 0 || observed <= 0 || summary.Ratio < policy.MinCoverageRatio
-		coverage[window], values[window] = summary, nil
-		if !summary.Insufficient {
-			value := float64(up) / float64(observed) * 100
-			values[window] = &value
-		}
+		values[window], coverage[window] = summarizeWindow(policy, eligible, observed, up, complete)
 	}
 	id := componentID(epochs, obs24h, lifecycle)
 	if id == "" && len(daily) > 0 {
@@ -130,6 +123,11 @@ func foldSpan(id string, from, to, asOf time.Time, policy Policy, epochs []Caden
 		if !sameComponent(id, o.ComponentID) || !IsAcceptedObservation(asOf, policy.MaxClockSkew, o) {
 			continue
 		}
+		// A failure measured during maintenance does not prove unavailability
+		// in the active part of a slot that straddles the transition.
+		if (!o.Reachable || degradedProbe(o, policy)) && lifecycleStatusAt(id, o.ObservedAt, lifecycle) == StatusMaintenance {
+			continue
+		}
 		key := slotKey{o.EpochID, o.SlotAt.UTC()}
 		if prior, exists := accepted[key]; !exists || o.ObservedAt.Before(prior.ObservedAt) {
 			accepted[key] = o
@@ -138,6 +136,15 @@ func foldSpan(id string, from, to, asOf time.Time, policy Policy, epochs []Caden
 	spans := lifecycleSpans(id, from, to, lifecycle)
 	matureThrough := asOf.Add(-policy.SettlementGrace)
 	var totals spanTotals
+	// Maintenance is defined by lifecycle, not by the existence of a cadence
+	// epoch: an unprobed maintenance node has no eligible or outage seconds.
+	for _, span := range spans {
+		if span.status == StatusMaintenance {
+			duration := span.end.Sub(span.start)
+			totals.expected += duration
+			totals.maintenance += duration
+		}
+	}
 	for _, slot := range ExpectedSlots(epochs, from, to) {
 		if !sameComponent(id, slot.ComponentID) {
 			continue
@@ -146,13 +153,11 @@ func foldSpan(id string, from, to, asOf time.Time, policy Policy, epochs []Caden
 		counted := false
 		for _, span := range spans {
 			duration := earlier(slot.End, span.end).Sub(later(slot.Start, span.start))
-			if duration <= 0 || retired(span.status) {
+			if duration <= 0 || retired(span.status) || span.status == StatusMaintenance {
 				continue
 			}
 			totals.expected += duration
 			switch {
-			case span.status == StatusMaintenance:
-				totals.maintenance += duration
 			case !observed:
 				if !slot.End.After(matureThrough) {
 					totals.unknown += duration
@@ -195,12 +200,26 @@ func componentID(epochs []CadenceEpoch, obs []ProbeObservation, lifecycle []Life
 func sameComponent(a, b string) bool { return a == "" || b == "" || a == b }
 func retired(status string) bool     { return status == "inactive" || status == "closed" }
 
+func lifecycleStatusAt(id string, at time.Time, lifecycle []LifecycleInterval) string {
+	var status string
+	var since time.Time
+	for _, l := range lifecycle {
+		if sameComponent(id, l.ComponentID) && !at.Before(l.StartedAt) && (l.EndedAt == nil || at.Before(*l.EndedAt)) && !l.StartedAt.Before(since) {
+			status, since = l.OperatorStatus, l.StartedAt
+		}
+	}
+	return status
+}
+
 type lifecycleSpan struct {
 	start, end time.Time
 	status     string
 }
 
 func lifecycleSpans(id string, from, to time.Time, lifecycle []LifecycleInterval) []lifecycleSpan {
+	if !from.Before(to) {
+		return nil
+	}
 	bounds := []time.Time{from, to}
 	var overlaps []LifecycleInterval
 	for _, interval := range lifecycle {

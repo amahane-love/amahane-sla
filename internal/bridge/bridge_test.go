@@ -28,7 +28,7 @@ func TestPollNodesParsesRosterAndErrors(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"components": [
 				{"id":"site","kind":"service","name":"Cloud site","status":"ok"},
-				{"kind":"node","name":"eu-01","nodeCode":"eu-01","nodeState":"active","capacity":"open","status":"ok","checkedAt":"2026-12-13T12:00:00Z"},
+				{"kind":"node","name":"eu-01","nodeCode":"eu-01","country":" us ","nodeState":"active","capacity":"open","status":"ok","checkedAt":"2026-12-13T12:00:00Z"},
 				{"kind":"node","name":"eu-02","nodeCode":"eu-02","nodeState":"active","capacity":"full","status":"degraded","statusReason":"wings_hold","checkedAt":"2026-12-13T12:00:00Z"},
 				{"kind":"node","name":"eu-03","nodeCode":"eu-03","nodeState":"maintenance","status":"maintenance"}
 			]
@@ -44,7 +44,7 @@ func TestPollNodesParsesRosterAndErrors(t *testing.T) {
 	if len(nodes) != 3 {
 		t.Fatalf("expected 3 nodes, got %d", len(nodes))
 	}
-	if nodes[0].ComponentID != "node:eu-01" || nodes[0].CapacityState != "open" || nodes[0].Reachable == nil || !*nodes[0].Reachable {
+	if nodes[0].ComponentID != "node:eu-01" || nodes[0].Country != "US" || nodes[0].CapacityState != "open" || nodes[0].Reachable == nil || !*nodes[0].Reachable {
 		t.Fatalf("unexpected node[0]: %+v", nodes[0])
 	}
 	if !nodes[1].WingsHold || nodes[1].CapacityState != "full" {
@@ -77,7 +77,7 @@ func TestPollSignedRosterAndKeepCachedTargetsOnError(t *testing.T) {
 		switch r.URL.Path {
 		case "/nodes":
 			_, _ = w.Write([]byte(`{"generatedAt":"2026-12-13T12:00:00Z","project":"cloud","nodes":[
-				{"componentId":"node:existing","id":12,"nodeCode":"eu-1","name":"EU 1","nodeState":"maintenance","capacity":"full","wingsHold":true,"configured":true,"wingsUrl":"https://8.8.8.8/wings/"},
+				{"componentId":"node:existing","id":12,"nodeCode":"eu-1","name":"EU 1","country":" de ","nodeState":"maintenance","capacity":"full","wingsHold":true,"configured":true,"wingsUrl":"https://8.8.8.8/wings/"},
 				{"nodeCode":"eu-2","name":"EU 2","configured":true,"wingsUrl":"http://10.0.0.1:8080"},
 				{"nodeCode":"eu-3","name":"EU 3","configured":false,"wingsUrl":"https://8.8.8.8"},
 				{"nodeCode":"eu-4","name":"EU 4","configured":true}
@@ -103,7 +103,7 @@ func TestPollSignedRosterAndKeepCachedTargetsOnError(t *testing.T) {
 	if err != nil || len(nodes) != 4 {
 		t.Fatalf("PollNodes got %d nodes, err=%v", len(nodes), err)
 	}
-	if n := nodes[0]; n.ComponentID != "node:existing" || n.NodeCode != "eu-1" || n.Project != "cloud" || !n.Configured || n.ProbeType != "http" || n.ProbeURL != "https://8.8.8.8/wings/health" || n.IntervalSec != 60 || n.OperatorStatus != "maintenance" || n.CapacityState != "full" || !n.WingsHold {
+	if n := nodes[0]; n.ComponentID != "node:existing" || n.Country != "DE" || n.NodeCode != "eu-1" || n.Project != "cloud" || !n.Configured || n.ProbeType != "http" || n.ProbeURL != "https://8.8.8.8/wings/health" || n.IntervalSec != 60 || n.OperatorStatus != "maintenance" || n.CapacityState != "full" || !n.WingsHold {
 		t.Fatalf("unexpected direct node: %+v", n)
 	}
 	if nodes[1].ComponentID != "node:eu-2" {

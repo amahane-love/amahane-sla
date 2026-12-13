@@ -65,6 +65,7 @@ type remoteRosterPayload struct {
 		Name        string `json:"name"`
 		NodeState   string `json:"nodeState"`
 		Capacity    string `json:"capacity"`
+		Country     string `json:"country"`
 		WingsHold   bool   `json:"wingsHold"`
 		Configured  bool   `json:"configured"`
 		WingsURL    string `json:"wingsUrl"`
@@ -79,6 +80,7 @@ type remoteStatusPayload struct {
 		NodeCode  string     `json:"nodeCode"`
 		NodeState string     `json:"nodeState"`
 		Capacity  string     `json:"capacity"`
+		Country   string     `json:"country"`
 		Status    string     `json:"status"`
 		Reason    string     `json:"statusReason"`
 		CheckedAt *time.Time `json:"checkedAt"`
@@ -136,6 +138,7 @@ func (c *OriginClient) PollNodes(ctx context.Context) ([]store.BridgeNode, error
 		nodes = append(nodes, store.BridgeNode{
 			ComponentID:    id,
 			Project:        c.project,
+			Country:        strings.ToUpper(strings.TrimSpace(comp.Country)),
 			Name:           comp.Name,
 			NodeCode:       code,
 			OperatorStatus: opStatus,
@@ -181,6 +184,7 @@ func (c *OriginClient) pollRoster(ctx context.Context) ([]store.BridgeNode, erro
 		n := store.BridgeNode{
 			ComponentID:    id,
 			Project:        c.project,
+			Country:        strings.ToUpper(strings.TrimSpace(comp.Country)),
 			Name:           comp.Name,
 			NodeCode:       code,
 			OperatorStatus: strings.TrimSpace(comp.NodeState),
