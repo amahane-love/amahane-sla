@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"io"
@@ -207,11 +208,19 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role := "probe"
+	allowed := len(s.cfg.ExpectedObservers) == 0
 	for _, obs := range s.cfg.ExpectedObservers {
-		if obs.ID == report.ProbeID && obs.Role != "" {
-			role = obs.Role
+		if obs.ID == report.ProbeID {
+			allowed = true
+			if obs.Role != "" {
+				role = obs.Role
+			}
 			break
 		}
+	}
+	if !allowed {
+		http.Error(w, `{"error":"unexpected_observer"}`, http.StatusForbidden)
+		return
 	}
 	if err := s.store.IngestReport(r.Context(), report, role, time.Now().UTC(), true); err != nil {
 		s.logger.Error("ingest report failed", "probe", report.ProbeID, "error", err)
@@ -225,6 +234,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	afterStr := r.URL.Query().Get("after")
 	afterSeq, err := strconv.ParseInt(afterStr, 10, 64)
 	if err != nil || afterSeq < 0 {
@@ -252,12 +262,21 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	ts := r.Header.Get(proto.HeaderTimestamp)
 	sig := r.Header.Get(proto.HeaderSignature)
 	if err := proto.VerifyRequest(s.cfg.HMACSecret, ts, sig, []byte("targets"), time.Now().UTC(), 2*time.Minute); err != nil {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	bridgeTargets, err := s.store.ListBridgeProbeTargets(ctx)
+	if err != nil {
+		s.logger.Error("load bridge probe targets failed", "error", err)
+		http.Error(w, `{"error":"targets_failed"}`, http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(map[string]any{"targets": s.cfg.Targets})
+	_ = json.NewEncoder(w).Encode(map[string]any{"targets": config.MergeTargets(s.cfg.Targets, bridgeTargets)})
 }

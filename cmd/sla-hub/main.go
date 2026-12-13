@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -38,6 +39,7 @@ func main() {
 		logger.Error("open sqlite store failed", "error", err)
 		os.Exit(1)
 	}
+	st.SetExpectedObservers(cfg.HubID, cfg.ExpectedObservers, cfg.PeerStaleAfter)
 	defer st.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -63,31 +65,32 @@ func main() {
 	runner := prober.NewRunner(5*time.Second, 4*time.Second)
 	notifier := notify.New(cfg.AlertDiscordHook, cfg.AlertTelegramBot, cfg.AlertTelegramChat)
 	syncClient := syncer.NewPeerSyncClient(cfg.HubID, cfg.HMACSecret, cfg.SyncPeerURL, cfg.SyncPeerAddr)
-	bridgeClient := bridge.NewOriginClient(cfg.BridgeOrigin, cfg.BridgeProject)
+	bridgeClient := bridge.NewRosterClient(cfg.BridgeNodesURL, cfg.BridgeOrigin, cfg.HubID, cfg.BridgeSecret, cfg.BridgeProject, false)
 
+	var probeStart int
 	// Run initial bridge poll + local probe + peer sync + full rollup immediately at startup.
 	runBridge(ctx, cfg, st, bridgeClient, srv, logger)
-	runSelfProbe(ctx, cfg, st, runner, srv, logger)
+	runSelfProbe(ctx, cfg, st, runner, srv, logger, &probeStart)
 	runPeerSync(ctx, cfg, st, syncClient, srv, logger)
-	if err := st.RollupDaily(ctx, time.Now().UTC(), 90); err != nil {
+	if err := st.RollupDailyWithQuorum(ctx, time.Now().UTC(), cfg.ExpectedObservers, cfg.PeerStaleAfter, 90); err != nil {
 		logger.Warn("startup sla daily rollup failed", "error", err)
 	}
 
 	go loopTicker(ctx, cfg.ProbeInterval, func() {
-		runSelfProbe(ctx, cfg, st, runner, srv, logger)
+		runSelfProbe(ctx, cfg, st, runner, srv, logger, &probeStart)
 		evaluateAlerts(ctx, cfg, st, notifier, logger)
 	})
 	go loopTicker(ctx, cfg.SyncInterval, func() {
 		runPeerSync(ctx, cfg, st, syncClient, srv, logger)
 	})
-	if cfg.BridgeOrigin != "" {
+	if cfg.BridgeNodesURL != "" || cfg.BridgeOrigin != "" {
 		go loopTicker(ctx, cfg.BridgeInterval, func() {
 			runBridge(ctx, cfg, st, bridgeClient, srv, logger)
 		})
 	}
 	go loopTicker(ctx, 5*time.Minute, func() {
 		t := time.Now().UTC()
-		if err := st.RollupDaily(ctx, t, 3); err != nil {
+		if err := st.RollupDailyWithQuorum(ctx, t, cfg.ExpectedObservers, cfg.PeerStaleAfter, 3); err != nil {
 			logger.Warn("sla daily rollup failed", "error", err)
 		}
 		if err := st.PruneOldObservations(ctx, t, 92*24*time.Hour); err != nil {
@@ -125,14 +128,27 @@ func loopTicker(ctx context.Context, interval time.Duration, fn func()) {
 	}
 }
 
-func runSelfProbe(ctx context.Context, cfg config.HubConfig, st *store.Store, runner *prober.Runner, srv *web.Server, logger *slog.Logger) {
-	if len(cfg.Targets) == 0 {
-		return
+func runSelfProbe(ctx context.Context, cfg config.HubConfig, st *store.Store, runner *prober.Runner, srv *web.Server, logger *slog.Logger, start *int) {
+	budget := 50 * time.Second
+	if cfg.ProbeInterval > 0 {
+		budget = min(budget, cfg.ProbeInterval)
 	}
+	probeCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	now := time.Now().UTC()
-	samples := make([]proto.Sample, 0, len(cfg.Targets))
-	for _, target := range cfg.Targets {
-		samples = append(samples, runner.ProbeTarget(ctx, target, now))
+	listCtx, cancelList := context.WithTimeout(probeCtx, min(5*time.Second, budget/4))
+	bridgeTargets, err := st.ListBridgeProbeTargets(listCtx)
+	cancelList()
+	if err != nil {
+		logger.Warn("load bridge probe targets failed", "error", err)
+	}
+	targets := config.MergeTargets(cfg.Targets, bridgeTargets)
+	samples := probeBatch(probeCtx, targets, now, start, runner.ProbeTarget)
+	if len(samples) < len(targets) && ctx.Err() == nil {
+		logger.Warn("self probe batch deadline reached", "completed", len(samples), "targets", len(targets))
+	}
+	if len(samples) == 0 {
+		return
 	}
 	report := proto.ProbeReport{
 		ProbeID: cfg.HubID,
@@ -140,15 +156,61 @@ func runSelfProbe(ctx context.Context, cfg config.HubConfig, st *store.Store, ru
 		SentAt:  now,
 		Samples: samples,
 	}
-	if err := st.IngestReport(ctx, report, "hub", now, true); err != nil {
+	ingestCtx, cancelIngest := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelIngest()
+	if err := st.IngestReport(ingestCtx, report, "hub", now, true); err != nil {
 		logger.Warn("self probe ingest failed", "error", err)
 		return
 	}
 	srv.InvalidateCache()
 }
 
+// probeBatch starts where the prior batch left off rather than always probing the same prefix.
+// start belongs to the single caller that runs both the startup probe and the ticker.
+func probeBatch(ctx context.Context, targets []config.TargetConfig, now time.Time, start *int, probe func(context.Context, config.TargetConfig, time.Time) proto.Sample) []proto.Sample {
+	const maxProbeWorkers = 32
+	if len(targets) == 0 {
+		return nil
+	}
+	first := *start % len(targets)
+	jobs := make(chan int, len(targets))
+	for i := range targets {
+		jobs <- (first + i) % len(targets)
+	}
+	close(jobs)
+	results := make([]proto.Sample, len(targets))
+	var workers sync.WaitGroup
+	for range min(maxProbeWorkers, len(targets)) {
+		workers.Go(func() {
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				sample := probe(ctx, targets[i], now)
+				if ctx.Err() == nil {
+					results[i] = sample
+				}
+			}
+		})
+	}
+	workers.Wait()
+	samples := results[:0]
+	for _, sample := range results {
+		if sample.ComponentID != "" {
+			samples = append(samples, sample)
+		}
+	}
+	// Move forward even if everything timed out or the full roster completed.
+	advance := len(samples)
+	if advance == 0 || advance == len(targets) {
+		advance = 1
+	}
+	*start = (first + advance) % len(targets)
+	return samples
+}
+
 func runBridge(ctx context.Context, cfg config.HubConfig, st *store.Store, client *bridge.OriginClient, srv *web.Server, logger *slog.Logger) {
-	if client == nil || cfg.BridgeOrigin == "" {
+	if client == nil || (cfg.BridgeNodesURL == "" && cfg.BridgeOrigin == "") {
 		return
 	}
 	nodes, err := client.PollNodes(ctx)
@@ -167,8 +229,7 @@ func runPeerSync(ctx context.Context, cfg config.HubConfig, st *store.Store, cli
 	if cfg.SyncPeerURL == "" || cfg.SyncPeerID == "" {
 		return
 	}
-	now := time.Now().UTC()
-	applied, err := client.SyncOnce(ctx, st, cfg.SyncPeerID, now)
+	applied, err := client.SyncOnce(ctx, st, cfg.SyncPeerID, time.Time{})
 	if err != nil {
 		logger.Warn("peer sync failed", "peer", cfg.SyncPeerID, "error", err)
 		return

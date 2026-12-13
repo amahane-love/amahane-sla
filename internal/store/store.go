@@ -8,12 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/amahane-love/amahane-sla/internal/config"
+	"github.com/amahane-love/amahane-sla/internal/prober"
 	"github.com/amahane-love/amahane-sla/internal/proto"
 	"github.com/amahane-love/amahane-sla/internal/sla"
 	_ "modernc.org/sqlite"
@@ -37,7 +40,10 @@ CREATE TABLE IF NOT EXISTS components (
 	interval_sec INTEGER NOT NULL DEFAULT 60,
 	phase_sec INTEGER NOT NULL DEFAULT 0,
 	source_origin TEXT NOT NULL DEFAULT 'config',
-	updated_at TEXT NOT NULL
+	updated_at TEXT NOT NULL,
+	bridge_local_at TEXT NOT NULL DEFAULT '',
+	bridge_peer_id TEXT NOT NULL DEFAULT '',
+	bridge_peer_seq INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS observers (
@@ -91,6 +97,7 @@ CREATE TABLE IF NOT EXISTS quorum_observations (
 	observer_count INTEGER NOT NULL DEFAULT 1,
 	down_votes INTEGER NOT NULL DEFAULT 0,
 	up_votes INTEGER NOT NULL DEFAULT 0,
+	require_down_quorum INTEGER NOT NULL DEFAULT 0,
 	updated_at TEXT NOT NULL,
 	PRIMARY KEY (component_id, epoch_id, slot_at)
 );
@@ -129,6 +136,7 @@ CREATE TABLE IF NOT EXISTS component_quorum_state (
 	pass_streak INTEGER NOT NULL DEFAULT 0,
 	last_alert_status TEXT NOT NULL DEFAULT '',
 	last_alert_at TEXT,
+	last_slot_at TEXT NOT NULL DEFAULT '',
 	updated_at TEXT NOT NULL
 );
 
@@ -161,9 +169,14 @@ CREATE INDEX IF NOT EXISTS incidents_comp_idx ON incidents (component_id, starte
 `
 
 type Store struct {
-	db     *sql.DB
-	mu     sync.Mutex
-	policy sla.Policy
+	db           *sql.DB
+	mu           sync.Mutex
+	policy       sla.Policy
+	allowPrivate bool
+
+	selfHubID          string
+	expectedObservers  []config.ProbePeer
+	observerStaleAfter time.Duration
 }
 
 func Open(dbPath string, policy sla.Policy) (*Store, error) {
@@ -196,10 +209,49 @@ func Open(dbPath string, policy sla.Policy) (*Store, error) {
 	for _, alter := range []string{
 		`ALTER TABLE components ADD COLUMN public_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE components ADD COLUMN project TEXT NOT NULL DEFAULT 'cloud'`,
+		`ALTER TABLE components ADD COLUMN bridge_local_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE components ADD COLUMN bridge_peer_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE components ADD COLUMN bridge_peer_seq INTEGER NOT NULL DEFAULT 0`,
 	} {
-		_, _ = db.Exec(alter)
+		if _, err := db.Exec(alter); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate components: %w", err)
+		}
+	}
+	if _, err := db.Exec(`ALTER TABLE component_quorum_state ADD COLUMN last_slot_at TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name: last_slot_at") {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate quorum state: %w", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE quorum_observations ADD COLUMN require_down_quorum INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column name: require_down_quorum") {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate observation quorum policy: %w", err)
 	}
 	return &Store{db: db, policy: policy}, nil
+}
+
+// SetExpectedObservers configures which observers may vote and when they become stale.
+func (s *Store) SetExpectedObservers(selfHubID string, expected []config.ProbePeer, staleAfter time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.selfHubID = selfHubID
+	s.observerStaleAfter = staleAfter
+	s.expectedObservers = append([]config.ProbePeer(nil), expected...)
+}
+
+// canVote is called under s.mu. The synthetic origin can only vote on legacy bridge targets.
+func (s *Store) canVote(probeID, probeType string) bool {
+	if probeID == "origin-bridge" {
+		return probeType == "bridge"
+	}
+	if len(s.expectedObservers) == 0 {
+		return true
+	}
+	for _, peer := range s.expectedObservers {
+		if probeID != "" && peer.ID == probeID {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) Close() error {
@@ -249,7 +301,7 @@ func (s *Store) UpsertConfigTargets(ctx context.Context, defaultProject string, 
 		if pubID == "" {
 			pubID = t.ComponentID
 		}
-		if err := upsertComponentTx(ctx, tx, t.ComponentID, pubID, proj, t.Kind, t.Name, t.NodeCode, "active", "", false, true, t.ProbeType, t.URL, t.Address, t.IntervalSec, t.PhaseSec, "config", now); err != nil {
+		if _, err := upsertComponentTx(ctx, tx, t.ComponentID, pubID, proj, t.Kind, t.Name, t.NodeCode, "active", "", false, true, t.ProbeType, t.URL, t.Address, t.IntervalSec, t.PhaseSec, "config", now, bridgeTargetVersion{}); err != nil {
 			return err
 		}
 	}
@@ -257,18 +309,21 @@ func (s *Store) UpsertConfigTargets(ctx context.Context, defaultProject string, 
 }
 
 type BridgeNode struct {
-	ComponentID    string `json:"componentId"`
-	Project        string `json:"project,omitempty"`
-	Name           string `json:"name"`
-	NodeCode       string `json:"nodeCode"`
-	OperatorStatus string `json:"operatorStatus"`
-	CapacityState  string `json:"capacityState"`
-	WingsHold      bool   `json:"wingsHold"`
-	Configured     bool   `json:"configured"`
+	ComponentID    string     `json:"componentId"`
+	Project        string     `json:"project,omitempty"`
+	Name           string     `json:"name"`
+	NodeCode       string     `json:"nodeCode"`
+	OperatorStatus string     `json:"operatorStatus"`
+	CapacityState  string     `json:"capacityState"`
+	WingsHold      bool       `json:"wingsHold"`
+	Configured     bool       `json:"configured"`
+	ProbeType      string     `json:"probeType,omitempty"`
+	ProbeURL       string     `json:"probeUrl,omitempty"`
+	IntervalSec    int        `json:"intervalSec,omitempty"`
 	LastCheckedAt  *time.Time `json:"lastCheckedAt,omitempty"`
-	Reachable      *bool  `json:"reachable,omitempty"`
-	LatencyMs      int    `json:"latencyMs,omitempty"`
-	ErrorCode      string `json:"errorCode,omitempty"`
+	Reachable      *bool      `json:"reachable,omitempty"`
+	LatencyMs      int        `json:"latencyMs,omitempty"`
+	ErrorCode      string     `json:"errorCode,omitempty"`
 }
 
 func (s *Store) UpsertBridgeNodes(ctx context.Context, project string, nodes []BridgeNode, now time.Time) error {
@@ -283,25 +338,28 @@ func (s *Store) UpsertBridgeNodes(ctx context.Context, project string, nodes []B
 	}
 	defer tx.Rollback()
 
+	version := bridgeTargetVersion{localAt: now}
 	seen := make(map[string]struct{}, len(nodes))
 	for _, n := range nodes {
 		if n.Project == "" {
 			n.Project = project
 		}
+		s.setBridgeProbeDefaults(&n)
 		seen[n.ComponentID] = struct{}{}
-		if err := upsertComponentTx(ctx, tx, n.ComponentID, "", n.Project, "node", n.Name, n.NodeCode, n.OperatorStatus, n.CapacityState, n.WingsHold, n.Configured, "bridge", "", "", int(s.policy.NodeInterval/time.Second), 0, "bridge", now); err != nil {
+		written, err := upsertBridgeNodeTx(ctx, tx, n, now, version)
+		if err != nil {
 			return err
 		}
-		if payloadBytes, merr := json.Marshal(n); merr == nil {
-			sum := sha256.Sum256([]byte(fmt.Sprintf("tgt|%s|%s|%s|%s|%v|%v|%s", n.ComponentID, n.Name, n.OperatorStatus, n.CapacityState, n.WingsHold, n.Configured, now.UTC().Truncate(time.Minute).Format(time.RFC3339))))
-			eventID := "tgt_" + hex.EncodeToString(sum[:16])
-			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO sync_outbox (event_id, kind, component_id, probe_id, payload_json, created_at) VALUES (?, 'target', ?, 'origin-bridge', ?, ?)`,
-				eventID, n.ComponentID, string(payloadBytes), formatTime(now))
+		if !written {
+			continue // Config-owned components must not acquire bridge events or votes.
 		}
-		if n.LastCheckedAt != nil && n.Reachable != nil {
+		if err := emitBridgeTargetTx(ctx, tx, n, now); err != nil {
+			return err
+		}
+		if n.ProbeType != "http" && n.LastCheckedAt != nil && n.Reachable != nil {
 			interval := max(time.Minute, s.policy.NodeInterval)
 			slotAt := sla.NormalizeSlot(n.LastCheckedAt.UTC(), interval, 0)
-			if err := s.recordObserverSampleTx(ctx, tx, "origin-bridge", "origin", proto.Sample{
+			if _, err := s.recordObserverSampleTx(ctx, tx, "origin-bridge", "origin", proto.Sample{
 				ComponentID: n.ComponentID,
 				Kind:        "node",
 				Source:      sla.SourceWings,
@@ -317,35 +375,130 @@ func (s *Store) UpsertBridgeNodes(ctx context.Context, project string, nodes []B
 			}
 		}
 	}
-	// Mark bridge-sourced nodes no longer present in the live roster as closed (without deleting history).
-	rows, err := tx.QueryContext(ctx, `SELECT component_id FROM components WHERE kind = 'node' AND source_origin = 'bridge' AND project = ?`, project)
+	// Close missing bridge nodes without deleting their history, and tell peers about the removal.
+	rows, err := tx.QueryContext(ctx, `
+SELECT component_id, name, node_code, capacity_state, wings_hold, probe_type, target_url, interval_sec, configured FROM components
+WHERE kind = 'node' AND source_origin = 'bridge' AND project = ? AND operator_status <> 'closed'`, project)
 	if err != nil {
 		return err
 	}
-	var toClose []string
+	var toClose []BridgeNode
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		n := BridgeNode{Project: project, OperatorStatus: "closed"}
+		if err := rows.Scan(&n.ComponentID, &n.Name, &n.NodeCode, &n.CapacityState, &n.WingsHold,
+			&n.ProbeType, &n.ProbeURL, &n.IntervalSec, &n.Configured); err != nil {
 			rows.Close()
 			return err
 		}
-		if _, ok := seen[id]; !ok {
-			toClose = append(toClose, id)
+		if _, ok := seen[n.ComponentID]; !ok {
+			toClose = append(toClose, n)
 		}
 	}
 	rows.Close()
-	for _, id := range toClose {
-		if _, err := tx.ExecContext(ctx, `UPDATE components SET operator_status = 'closed', updated_at = ? WHERE component_id = ?`, formatTime(now), id); err != nil {
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, n := range toClose {
+		if _, err := upsertBridgeNodeTx(ctx, tx, n, now, version); err != nil {
 			return err
 		}
-		if err := ensureLifecycleTx(ctx, tx, id, "closed", now); err != nil {
+		if err := emitBridgeTargetTx(ctx, tx, n, now); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func upsertComponentTx(ctx context.Context, tx *sql.Tx, id, publicID, project, kind, name, nodeCode, opStatus, capacity string, wingsHold, configured bool, probeType, targetURL, addr string, intervalSec, phaseSec int, origin string, now time.Time) error {
+func emitBridgeTargetTx(ctx context.Context, tx *sql.Tx, n BridgeNode, at time.Time) error {
+	// Health votes are separate events, not part of the roster version.
+	n.LastCheckedAt, n.Reachable, n.LatencyMs, n.ErrorCode = nil, nil, 0, ""
+	payload, err := json.Marshal(n)
+	if err != nil {
+		return err
+	}
+	createdAt := formatTime(at)
+	sum := sha256.Sum256(append([]byte(createdAt+"|"), payload...))
+	eventID := "tgt_" + hex.EncodeToString(sum[:16])
+	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO sync_outbox (event_id, kind, component_id, probe_id, payload_json, created_at) VALUES (?, 'target', ?, 'origin-bridge', ?, ?)`,
+		eventID, n.ComponentID, string(payload), createdAt)
+	return err
+}
+
+func (s *Store) setBridgeProbeDefaults(n *BridgeNode) {
+	if n.ProbeType == "" {
+		n.ProbeType = "bridge"
+	}
+	if n.ProbeType == "bridge" {
+		n.ProbeURL = ""
+	}
+	if n.IntervalSec <= 0 {
+		n.IntervalSec = int(s.policy.NodeInterval / time.Second)
+		if n.ProbeType == "http" || n.IntervalSec <= 0 {
+			n.IntervalSec = 60
+		}
+	}
+}
+
+// A local poll sets localAt and clears peer ordering; a peer write leaves localAt unchanged.
+type bridgeTargetVersion struct {
+	localAt time.Time
+	peerID  string
+	peerSeq int64
+}
+
+func upsertBridgeNodeTx(ctx context.Context, tx *sql.Tx, n BridgeNode, at time.Time, version bridgeTargetVersion) (bool, error) {
+	return upsertComponentTx(ctx, tx, n.ComponentID, "", n.Project, "node", n.Name, n.NodeCode, n.OperatorStatus, n.CapacityState,
+		n.WingsHold, n.Configured, n.ProbeType, n.ProbeURL, "", n.IntervalSec, 0, "bridge", at, version)
+}
+
+func (s *Store) validBridgeHealthURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && strings.HasSuffix(u.EscapedPath(), "/health") && prober.ValidateTargetSyntax(raw, s.allowPrivate) == nil
+}
+
+// ListBridgeProbeTargets returns cached nodes with valid direct probes, even if the origin is unavailable.
+func (s *Store) ListBridgeProbeTargets(ctx context.Context) ([]config.TargetConfig, error) {
+	targets, err := s.readBridgeProbeTargets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Hostname resolution is deferred to the probe runner, not the roster read.
+	valid := targets[:0]
+	for _, t := range targets {
+		if err := ctx.Err(); err != nil {
+			return valid, err
+		}
+		if s.validBridgeHealthURL(t.URL) {
+			valid = append(valid, t)
+		}
+	}
+	return valid, ctx.Err()
+}
+
+func (s *Store) readBridgeProbeTargets(ctx context.Context) ([]config.TargetConfig, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT component_id, public_id, project, kind, name, node_code, probe_type, target_url, interval_sec, phase_sec
+FROM components
+WHERE source_origin = 'bridge' AND probe_type = 'http'
+  AND operator_status NOT IN ('closed', 'inactive') AND configured = 1 AND target_url <> ''
+ORDER BY component_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var targets []config.TargetConfig
+	for rows.Next() {
+		var t config.TargetConfig
+		if err := rows.Scan(&t.ComponentID, &t.PublicID, &t.Project, &t.Kind, &t.Name, &t.NodeCode,
+			&t.ProbeType, &t.URL, &t.IntervalSec, &t.PhaseSec); err != nil {
+			return nil, err
+		}
+		targets = append(targets, t)
+	}
+	return targets, rows.Err()
+}
+
+func upsertComponentTx(ctx context.Context, tx *sql.Tx, id, publicID, project, kind, name, nodeCode, opStatus, capacity string, wingsHold, configured bool, probeType, targetURL, addr string, intervalSec, phaseSec int, origin string, at time.Time, version bridgeTargetVersion) (bool, error) {
 	if opStatus == "" {
 		opStatus = "active"
 	}
@@ -355,18 +508,22 @@ func upsertComponentTx(ctx context.Context, tx *sql.Tx, id, publicID, project, k
 	if intervalSec <= 0 {
 		intervalSec = 60
 	}
-	_, err := tx.ExecContext(ctx, `
-INSERT INTO components (component_id, public_id, project, kind, name, node_code, operator_status, capacity_state, wings_hold, configured, probe_type, target_url, address, interval_sec, phase_sec, source_origin, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	var localAt string
+	if !version.localAt.IsZero() {
+		localAt = formatTime(version.localAt)
+	}
+	res, err := tx.ExecContext(ctx, `
+INSERT INTO components (component_id, public_id, project, kind, name, node_code, operator_status, capacity_state, wings_hold, configured, probe_type, target_url, address, interval_sec, phase_sec, source_origin, updated_at, bridge_local_at, bridge_peer_id, bridge_peer_seq)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(component_id) DO UPDATE SET
 	public_id = CASE WHEN excluded.public_id <> '' THEN excluded.public_id ELSE components.public_id END,
 	project = excluded.project,
 	kind = excluded.kind,
 	name = excluded.name,
 	node_code = CASE WHEN excluded.node_code <> '' THEN excluded.node_code ELSE components.node_code END,
-	operator_status = CASE WHEN excluded.source_origin = 'bridge' THEN excluded.operator_status ELSE components.operator_status END,
-	capacity_state = CASE WHEN excluded.source_origin = 'bridge' THEN excluded.capacity_state ELSE components.capacity_state END,
-	wings_hold = CASE WHEN excluded.source_origin = 'bridge' THEN excluded.wings_hold ELSE components.wings_hold END,
+	operator_status = CASE WHEN excluded.source_origin = 'bridge' OR components.source_origin = 'bridge' THEN excluded.operator_status ELSE components.operator_status END,
+	capacity_state = CASE WHEN excluded.source_origin = 'bridge' OR components.source_origin = 'bridge' THEN excluded.capacity_state ELSE components.capacity_state END,
+	wings_hold = CASE WHEN excluded.source_origin = 'bridge' OR components.source_origin = 'bridge' THEN excluded.wings_hold ELSE components.wings_hold END,
 	configured = excluded.configured,
 	probe_type = excluded.probe_type,
 	target_url = excluded.target_url,
@@ -374,18 +531,26 @@ ON CONFLICT(component_id) DO UPDATE SET
 	interval_sec = excluded.interval_sec,
 	phase_sec = excluded.phase_sec,
 	source_origin = excluded.source_origin,
-	updated_at = excluded.updated_at`,
-		id, publicID, project, kind, name, nodeCode, opStatus, capacity, boolInt(wingsHold), boolInt(configured), probeType, targetURL, addr, intervalSec, phaseSec, origin, formatTime(now))
+	updated_at = excluded.updated_at,
+	bridge_local_at = CASE WHEN excluded.source_origin = 'bridge' AND excluded.bridge_local_at = '' THEN components.bridge_local_at ELSE excluded.bridge_local_at END,
+	bridge_peer_id = excluded.bridge_peer_id,
+	bridge_peer_seq = excluded.bridge_peer_seq
+WHERE excluded.source_origin <> 'bridge' OR components.source_origin = 'bridge'`,
+		id, publicID, project, kind, name, nodeCode, opStatus, capacity, boolInt(wingsHold), boolInt(configured), probeType, targetURL, addr, intervalSec, phaseSec, origin, formatTime(at), localAt, version.peerID, version.peerSeq)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return ensureLifecycleTx(ctx, tx, id, opStatus, now)
+	written, err := res.RowsAffected()
+	if err != nil || written == 0 {
+		return false, err
+	}
+	return true, ensureLifecycleTx(ctx, tx, id, opStatus, at)
 }
 
 func ensureLifecycleTx(ctx context.Context, tx *sql.Tx, componentID, status string, at time.Time) error {
 	var id int64
-	var curStatus string
-	err := tx.QueryRowContext(ctx, `SELECT id, operator_status FROM lifecycle_intervals WHERE component_id = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1`, componentID).Scan(&id, &curStatus)
+	var curStatus, curStartedRaw string
+	err := tx.QueryRowContext(ctx, `SELECT id, operator_status, started_at FROM lifecycle_intervals WHERE component_id = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1`, componentID).Scan(&id, &curStatus, &curStartedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		_, err = tx.ExecContext(ctx, `INSERT INTO lifecycle_intervals (component_id, operator_status, started_at) VALUES (?, ?, ?)`, componentID, status, formatTime(at))
 		return err
@@ -395,6 +560,14 @@ func ensureLifecycleTx(ctx context.Context, tx *sql.Tx, componentID, status stri
 	}
 	if curStatus == status {
 		return nil
+	}
+	curStartedAt, err := parseTime(curStartedRaw)
+	if err != nil {
+		return err
+	}
+	// Roster ordering can accept a newer event with an older timestamp.
+	if at.Before(curStartedAt) {
+		at = curStartedAt
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE lifecycle_intervals SET ended_at = ? WHERE id = ?`, formatTime(at), id); err != nil {
 		return err
@@ -418,6 +591,8 @@ ON CONFLICT(probe_id) DO UPDATE SET
 	return err
 }
 
+const maxIngestClockSkew = 2 * time.Minute
+
 func (s *Store) IngestReport(ctx context.Context, report proto.ProbeReport, role string, now time.Time, emitOutbox bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -438,7 +613,7 @@ ON CONFLICT(probe_id) DO UPDATE SET
 		return err
 	}
 	for _, sample := range report.Samples {
-		if err := s.recordObserverSampleTx(ctx, tx, report.ProbeID, report.Region, sample, now, emitOutbox); err != nil {
+		if _, err := s.recordObserverSampleTx(ctx, tx, report.ProbeID, report.Region, sample, now, emitOutbox); err != nil {
 			return err
 		}
 	}
@@ -450,18 +625,30 @@ func sampleEventID(probeID string, sample proto.Sample) string {
 	return "smp_" + hex.EncodeToString(sum[:16])
 }
 
-func (s *Store) recordObserverSampleTx(ctx context.Context, tx *sql.Tx, probeID, region string, sample proto.Sample, now time.Time, emitOutbox bool) error {
-	if sample.ComponentID == "" || sample.SlotAt.IsZero() || sample.ObservedAt.IsZero() {
-		return nil
+func (s *Store) recordObserverSampleTx(ctx context.Context, tx *sql.Tx, probeID, region string, sample proto.Sample, now time.Time, emitOutbox bool) (bool, error) {
+	latestAllowed := now.Add(maxIngestClockSkew)
+	if sample.ComponentID == "" || sample.SlotAt.IsZero() || sample.ObservedAt.IsZero() ||
+		sample.ObservedAt.After(latestAllowed) || sample.SlotAt.After(latestAllowed) ||
+		sample.IntervalSec < 0 || sample.PhaseSec < 0 {
+		return false, nil
 	}
 	if sample.Source != sla.SourceService && sample.Source != sla.SourceWings {
-		return nil
+		return false, nil
 	}
-	if sample.IntervalSec <= 0 {
+	var probeType string
+	if probeID == "origin-bridge" || len(s.expectedObservers) >= 2 {
+		if err := tx.QueryRowContext(ctx, `SELECT probe_type FROM components WHERE component_id = ?`, sample.ComponentID).Scan(&probeType); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+	if !s.canVote(probeID, probeType) {
+		return false, nil // Untrusted samples must not create cadence epochs or enter the outbox.
+	}
+	if sample.IntervalSec == 0 {
 		sample.IntervalSec = 60
 	}
 	interval := time.Duration(sample.IntervalSec) * time.Second
-	phase := time.Duration(max(0, sample.PhaseSec)) * time.Second
+	phase := time.Duration(sample.PhaseSec) * time.Second
 	slotAt := sla.NormalizeSlot(sample.SlotAt.UTC(), interval, phase)
 	sample.SlotAt = slotAt
 
@@ -482,11 +669,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sample.IntervalSec, sample.PhaseSec, boolInt(sample.Reachable), max(0, sample.LatencyMs),
 		sample.HTTPStatus, sample.ErrorCode, tlsValid, tlsDays, formatTime(now))
 	if err != nil {
-		return err
+		return false, err
 	}
-	rowsAff, _ := res.RowsAffected()
-	if rowsAff == 0 {
-		return nil
+	rowsAff, err := res.RowsAffected()
+	if err != nil || rowsAff == 0 {
+		return false, err
 	}
 
 	if emitOutbox {
@@ -496,21 +683,21 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			Sample  proto.Sample `json:"sample"`
 		}{ProbeID: probeID, Region: region, Sample: sample})
 		if err != nil {
-			return err
+			return false, err
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT OR IGNORE INTO sync_outbox (event_id, kind, component_id, probe_id, payload_json, created_at)
 VALUES (?, 'sample', ?, ?, ?, ?)`,
 			sampleEventID(probeID, sample), sample.ComponentID, probeID, string(payloadBytes), formatTime(now)); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	epochID, err := ensureCadenceEpochTx(ctx, tx, sample.ComponentID, slotAt, sample.IntervalSec, sample.PhaseSec, sample.Source)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return recomputeSlotQuorumTx(ctx, tx, sample.ComponentID, epochID, slotAt, sample.Source, now)
+	return true, s.recomputeSlotQuorumTx(ctx, tx, sample.ComponentID, probeType, epochID, slotAt, sample.Source, now)
 }
 
 func ensureCadenceEpochTx(ctx context.Context, tx *sql.Tx, componentID string, slotAt time.Time, intervalSec, phaseSec int, source string) (int64, error) {
@@ -555,7 +742,7 @@ func ensureCadenceEpochTx(ctx context.Context, tx *sql.Tx, componentID string, s
 	return res.LastInsertId()
 }
 
-func recomputeSlotQuorumTx(ctx context.Context, tx *sql.Tx, componentID string, epochID int64, slotAt time.Time, source string, now time.Time) error {
+func (s *Store) recomputeSlotQuorumTx(ctx context.Context, tx *sql.Tx, componentID, probeType string, epochID int64, slotAt time.Time, source string, now time.Time) error {
 	rows, err := tx.QueryContext(ctx, `SELECT probe_id, observed_at, reachable, latency_ms, error_code
 FROM raw_probe_samples WHERE component_id = ? AND slot_at = ? AND source = ?`,
 		componentID, formatTime(slotAt), source)
@@ -579,6 +766,9 @@ FROM raw_probe_samples WHERE component_id = ? AND slot_at = ? AND source = ?`,
 		if err := rows.Scan(&r.probeID, &obsRaw, &reachInt, &r.latencyMs, &r.errorCode); err != nil {
 			return err
 		}
+		if !s.canVote(r.probeID, probeType) {
+			continue
+		}
 		obsAt, err := parseTime(obsRaw)
 		if err != nil {
 			return err
@@ -590,9 +780,42 @@ FROM raw_probe_samples WHERE component_id = ? AND slot_at = ? AND source = ?`,
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
 	if len(samples) == 0 {
 		return nil
 	}
+	originOnly := len(samples) == 1 && samples[0].probeID == "origin-bridge"
+	if len(samples) > 1 {
+		// A historical origin vote and a direct hub vote are not two independent
+		// hub votes. Keep origin-only slots for legacy targets, but do not mix them.
+		direct := samples[:0]
+		for _, sample := range samples {
+			if sample.probeID != "origin-bridge" {
+				direct = append(direct, sample)
+			}
+		}
+		samples = direct
+	}
+
+	// Record the policy with the verdict; later reads must not reinterpret it using
+	// current peer health or a newer component probe type.
+	requireDownQuorum := false
+	if len(s.expectedObservers) >= 2 && probeType != "bridge" && !originOnly {
+		_, expectedHealthy, err := loadObserverStatus(ctx, tx, now, s.selfHubID, s.expectedObservers, s.observerStaleAfter)
+		if err != nil {
+			return err
+		}
+		requireDownQuorum = expectedHealthy >= 2
+	}
+	// The same aligned slot can be recomputed into a replacement cadence epoch.
+	var priorPolicy int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(require_down_quorum), 0) FROM quorum_observations WHERE component_id = ? AND slot_at = ? AND source = ?`,
+		componentID, formatTime(slotAt), source).Scan(&priorPolicy); err != nil {
+		return err
+	}
+	requireDownQuorum = requireDownQuorum || priorPolicy == 1
 
 	var upVotes, downVotes int
 	var maxObs time.Time
@@ -636,8 +859,8 @@ FROM raw_probe_samples WHERE component_id = ? AND slot_at = ? AND source = ?`,
 
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO quorum_observations
-(component_id, epoch_id, slot_at, observed_at, source, reachable, latency_ms, error_code, observer_count, down_votes, up_votes, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+(component_id, epoch_id, slot_at, observed_at, source, reachable, latency_ms, error_code, observer_count, down_votes, up_votes, require_down_quorum, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(component_id, epoch_id, slot_at) DO UPDATE SET
 	observed_at = excluded.observed_at,
 	reachable = excluded.reachable,
@@ -646,8 +869,9 @@ ON CONFLICT(component_id, epoch_id, slot_at) DO UPDATE SET
 	observer_count = excluded.observer_count,
 	down_votes = excluded.down_votes,
 	up_votes = excluded.up_votes,
+	require_down_quorum = MAX(quorum_observations.require_down_quorum, excluded.require_down_quorum),
 	updated_at = excluded.updated_at`,
 		componentID, epochID, formatTime(slotAt), formatTime(maxObs), source, boolInt(reachable), latencyMs, errCode,
-		len(samples), downVotes, upVotes, formatTime(now))
+		len(samples), downVotes, upVotes, boolInt(requireDownQuorum), formatTime(now))
 	return err
 }

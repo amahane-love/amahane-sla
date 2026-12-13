@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,8 +17,9 @@ import (
 
 type StatusComponentExt struct {
 	sla.ComponentStatus
-	InternalID    string `json:"-"`
-	QuorumSummary string `json:"quorumSummary,omitempty"`
+	InternalID    string                `json:"-"`
+	LatestProbe   *sla.ProbeObservation `json:"-"`
+	QuorumSummary string                `json:"quorumSummary,omitempty"`
 }
 
 type StatusResponseExt struct {
@@ -32,6 +34,15 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 	defer s.mu.Unlock()
 
 	asOf = asOf.UTC()
+	observers, expectedHealthy, err := loadObserverStatus(ctx, s.db, asOf, selfHubID, expected, peerStaleAfter)
+	if err != nil {
+		return StatusResponseExt{}, err
+	}
+	mode := "quorum"
+	if fallbackSingle(len(expected), expectedHealthy) {
+		mode = "fallback_single"
+	}
+
 	query := `SELECT component_id, public_id, kind, name, node_code, operator_status, capacity_state, wings_hold, configured FROM components`
 	var args []any
 	if strings.TrimSpace(projectName) != "" {
@@ -78,6 +89,7 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 
 	for i := range inputs {
 		c := &inputs[i]
+		meta := metaByID[c.ID]
 		if err := s.loadComponentDataLocked(ctx, c, from24h, firstDay, asOf); err != nil {
 			return StatusResponseExt{}, err
 		}
@@ -86,7 +98,7 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 		if todayRec.ExpectedSec > 0 || todayRec.ObservedSec > 0 || todayRec.MaintenanceSec > 0 {
 			replaced := false
 			for j := range c.Daily {
-				if c.Daily[j].Day.UTC().Truncate(24*time.Hour).Equal(today) {
+				if c.Daily[j].Day.UTC().Truncate(24 * time.Hour).Equal(today) {
 					c.Daily[j] = todayRec
 					replaced = true
 					break
@@ -102,18 +114,8 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 			return StatusResponseExt{}, err
 		}
 		c.Current.Probe = latestObs
-		meta := metaByID[c.ID]
 		meta.quorumSummary = quorumSummary
 		metaByID[c.ID] = meta
-	}
-
-	observers, healthyCount, err := s.loadObserverStatusLocked(ctx, asOf, selfHubID, expected, peerStaleAfter)
-	if err != nil {
-		return StatusResponseExt{}, err
-	}
-	mode := "quorum"
-	if healthyCount < len(expected) && len(expected) > 1 {
-		mode = "fallback_single"
 	}
 
 	base := sla.BuildResponse(asOf, projectName, inputs, s.policy)
@@ -122,7 +124,7 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 		Project:     base.Project,
 		Quorum: proto.QuorumMeta{
 			ObserverCount: len(observers),
-			HealthyCount:  healthyCount,
+			HealthyCount:  expectedHealthy,
 			Mode:          mode,
 			Observers:     observers,
 		},
@@ -137,17 +139,27 @@ func (s *Store) BuildStatusResponse(ctx context.Context, asOf time.Time, project
 		ext.Components = append(ext.Components, StatusComponentExt{
 			ComponentStatus: comp,
 			InternalID:      internalID,
+			LatestProbe:     inputs[i].Current.Probe,
 			QuorumSummary:   meta.quorumSummary,
 		})
 	}
 	return ext, nil
 }
 
-func (s *Store) loadObserverStatusLocked(ctx context.Context, asOf time.Time, selfHubID string, expected []config.ProbePeer, staleAfter time.Duration) ([]proto.PeerSummary, int, error) {
+func fallbackSingle(expectedCount, expectedHealthy int) bool {
+	return expectedCount > 1 && expectedHealthy < expectedCount
+}
+
+type observerQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// loadObserverStatus works with a DB or the ingest transaction (which sees this report's heartbeat).
+func loadObserverStatus(ctx context.Context, q observerQuerier, asOf time.Time, selfHubID string, expected []config.ProbePeer, staleAfter time.Duration) ([]proto.PeerSummary, int, error) {
 	if staleAfter <= 0 {
 		staleAfter = 3 * time.Minute
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT probe_id, region, role, last_seen_at, last_latency_ms, status FROM observers ORDER BY probe_id`)
+	rows, err := q.QueryContext(ctx, `SELECT probe_id, region, role, last_seen_at, last_latency_ms, status FROM observers ORDER BY probe_id`)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -179,8 +191,11 @@ func (s *Store) loadObserverStatusLocked(ctx context.Context, asOf time.Time, se
 
 	var out []proto.PeerSummary
 	used := map[string]bool{}
-	healthy := 0
+	expectedHealthy := 0
 	for _, exp := range expected {
+		if used[exp.ID] || exp.ID == "" || exp.ID == "origin-bridge" {
+			continue
+		}
 		p, ok := seen[exp.ID]
 		if !ok {
 			p = proto.PeerSummary{
@@ -199,32 +214,34 @@ func (s *Store) loadObserverStatusLocked(ctx context.Context, asOf time.Time, se
 			}
 		}
 		if p.Status == "ok" {
-			healthy++
+			expectedHealthy++
 		}
 		used[exp.ID] = true
 		out = append(out, p)
 	}
 	for id, p := range seen {
 		if !used[id] {
-			if p.Status == "ok" {
-				healthy++
-			}
 			out = append(out, p)
 		}
 	}
-	return out, healthy, nil
+	return out, expectedHealthy, nil
 }
 
 func (s *Store) loadLatestQuorumLocked(ctx context.Context, componentID string, asOf time.Time) (*sla.ProbeObservation, string, error) {
+	// Keep showing the last eligible verdict while a newer failure awaits its peer vote.
+	// The normal telemetry staleness limit still applies to that older verdict.
+	// Slots are whole seconds; strip the UTC suffix from variable-precision observation
+	// timestamps so .5Z sorts after Z, not before it.
 	var obs sla.ProbeObservation
 	var slotRaw, obsRaw string
 	var reachInt, latencyMs, obsCount, downVotes, upVotes int
 	err := s.db.QueryRowContext(ctx, `
 SELECT epoch_id, slot_at, observed_at, source, reachable, latency_ms, error_code, observer_count, down_votes, up_votes
 FROM quorum_observations
-WHERE component_id = ? AND slot_at <= ? AND observed_at <= ?
-ORDER BY slot_at DESC, observed_at DESC LIMIT 1`,
-		componentID, formatTime(asOf), formatTime(asOf)).
+WHERE component_id = ? AND slot_at <= ? AND rtrim(observed_at, 'Z') <= ?
+  AND (require_down_quorum = 0 OR reachable = 1 OR down_votes >= 2)
+ORDER BY slot_at DESC, rtrim(observed_at, 'Z') DESC LIMIT 1`,
+		componentID, formatTime(asOf.Truncate(time.Second)), strings.TrimSuffix(formatTime(asOf), "Z")).
 		Scan(&obs.EpochID, &slotRaw, &obsRaw, &obs.Source, &reachInt, &latencyMs, &obs.ErrorCode, &obsCount, &downVotes, &upVotes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", nil
@@ -244,8 +261,9 @@ ORDER BY slot_at DESC, observed_at DESC LIMIT 1`,
 	return &obs, summary, nil
 }
 
-func (s *Store) loadComponentDataLocked(ctx context.Context, c *sla.ComponentInput, from24h, firstDay, asOf time.Time) error {
-	eRows, err := s.db.QueryContext(ctx, `SELECT epoch_id, started_at, ended_at, interval_sec, phase_sec FROM cadence_epochs WHERE component_id = ? AND started_at <= ? ORDER BY started_at, epoch_id`, c.ID, formatTime(asOf))
+func (s *Store) loadComponentDataLocked(ctx context.Context, c *sla.ComponentInput, from, firstDay, asOf time.Time) error {
+	lastSlotTime := formatTime(asOf.Truncate(time.Second))
+	eRows, err := s.db.QueryContext(ctx, `SELECT epoch_id, started_at, ended_at, interval_sec, phase_sec FROM cadence_epochs WHERE component_id = ? AND started_at <= ? ORDER BY started_at, epoch_id`, c.ID, lastSlotTime)
 	if err != nil {
 		return err
 	}
@@ -270,7 +288,12 @@ func (s *Store) loadComponentDataLocked(ctx context.Context, c *sla.ComponentInp
 	}
 	eRows.Close()
 
-	oRows, err := s.db.QueryContext(ctx, `SELECT epoch_id, slot_at, observed_at, source, reachable, latency_ms, error_code FROM quorum_observations WHERE component_id = ? AND slot_at >= ? AND slot_at <= ? ORDER BY slot_at`, c.ID, formatTime(from24h.Add(-time.Hour)), formatTime(asOf))
+	oRows, err := s.db.QueryContext(ctx, `
+SELECT epoch_id, slot_at, observed_at, source, reachable, latency_ms, error_code
+FROM quorum_observations
+WHERE component_id = ? AND slot_at >= ? AND slot_at <= ?
+  AND (require_down_quorum = 0 OR reachable = 1 OR down_votes >= 2)
+ORDER BY slot_at`, c.ID, formatTime(from.Add(-time.Hour).Truncate(time.Second)), lastSlotTime)
 	if err != nil {
 		return err
 	}
@@ -290,8 +313,11 @@ func (s *Store) loadComponentDataLocked(ctx context.Context, c *sla.ComponentInp
 		c.Observations = append(c.Observations, o)
 	}
 	oRows.Close()
+	if err := oRows.Err(); err != nil {
+		return err
+	}
 
-	lRows, err := s.db.QueryContext(ctx, `SELECT operator_status, started_at, ended_at FROM lifecycle_intervals WHERE component_id = ? AND started_at <= ? ORDER BY started_at, id`, c.ID, formatTime(asOf))
+	lRows, err := s.db.QueryContext(ctx, `SELECT operator_status, started_at, ended_at FROM lifecycle_intervals WHERE component_id = ? AND rtrim(started_at, 'Z') <= ? ORDER BY rtrim(started_at, 'Z'), id`, c.ID, strings.TrimSuffix(formatTime(asOf), "Z"))
 	if err != nil {
 		return err
 	}
@@ -333,6 +359,11 @@ func (s *Store) loadComponentDataLocked(ctx context.Context, c *sla.ComponentInp
 }
 
 func (s *Store) RollupDaily(ctx context.Context, asOf time.Time, daysBack ...int) error {
+	return s.RollupDailyWithQuorum(ctx, asOf, nil, 0, daysBack...)
+}
+
+// RollupDailyWithQuorum uses the per-slot policy recorded at ingest, not current observer health.
+func (s *Store) RollupDailyWithQuorum(ctx context.Context, asOf time.Time, _ []config.ProbePeer, _ time.Duration, daysBack ...int) error {
 	lookback := 3
 	if len(daysBack) > 0 && daysBack[0] > 0 {
 		lookback = daysBack[0]
@@ -356,10 +387,14 @@ func (s *Store) RollupDaily(ctx context.Context, asOf time.Time, daysBack ...int
 		ids = append(ids, id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
+	firstDay := today.AddDate(0, 0, 1-lookback)
 	for _, id := range ids {
 		c := sla.ComponentInput{ID: id}
-		if err := s.loadComponentDataLocked(ctx, &c, today.AddDate(0, 0, -lookback), today.AddDate(0, 0, -lookback), asOf); err != nil {
+		if err := s.loadComponentDataLocked(ctx, &c, firstDay, firstDay, asOf); err != nil {
 			return err
 		}
 		for offset := lookback - 1; offset >= 0; offset-- {
@@ -369,30 +404,14 @@ func (s *Store) RollupDaily(ctx context.Context, asOf time.Time, daysBack ...int
 			if err == nil && rawPruned == 1 {
 				continue
 			}
-			var dayObs []sla.ProbeObservation
-			oRows, err := s.db.QueryContext(ctx, `SELECT epoch_id, slot_at, observed_at, source, reachable, latency_ms, error_code FROM quorum_observations WHERE component_id = ? AND slot_at >= ? AND slot_at < ?`,
-				id, formatTime(day.Add(-time.Hour)), formatTime(day.Add(24*time.Hour)))
-			if err != nil {
-				return err
-			}
-			for oRows.Next() {
-				var o sla.ProbeObservation
-				var slotRaw, obsRaw string
-				var reachInt, latMs int
-				if err := oRows.Scan(&o.EpochID, &slotRaw, &obsRaw, &o.Source, &reachInt, &latMs, &o.ErrorCode); err != nil {
-					oRows.Close()
-					return err
-				}
-				o.ComponentID = id
-				o.SlotAt, _ = parseTime(slotRaw)
-				o.ObservedAt, _ = parseTime(obsRaw)
-				o.Reachable = reachInt == 1
-				o.Latency = time.Duration(latMs) * time.Millisecond
-				dayObs = append(dayObs, o)
-			}
-			oRows.Close()
-
-			rec := sla.FoldDay(day, asOf, s.policy, c.Epochs, dayObs, c.Lifecycle)
+			// Slice the already filtered observations, including overlap from the preceding hour.
+			start := sort.Search(len(c.Observations), func(i int) bool {
+				return !c.Observations[i].SlotAt.Before(day.Add(-time.Hour))
+			})
+			end := sort.Search(len(c.Observations), func(i int) bool {
+				return !c.Observations[i].SlotAt.Before(day.Add(24 * time.Hour))
+			})
+			rec := sla.FoldDay(day, asOf, s.policy, c.Epochs, c.Observations[start:end], c.Lifecycle)
 			if rec.ExpectedSec == 0 && rec.ObservedSec == 0 && rec.MaintenanceSec == 0 {
 				continue
 			}
@@ -484,6 +503,36 @@ func (s *Store) PeerCursor(ctx context.Context, peerID string) (int64, error) {
 }
 
 func (s *Store) ApplyPeerSync(ctx context.Context, peerID, peerRegion string, nextCursor int64, records []proto.SyncRecord, now time.Time) (int, error) {
+	// Validate target shape without resolving DNS; the runner checks destinations before connecting.
+	latestAllowed := now.Add(maxIngestClockSkew)
+	targets := make(map[int]BridgeNode)
+	for i, rec := range records {
+		if rec.Kind != "target" || rec.CreatedAt.IsZero() || rec.CreatedAt.After(latestAllowed) {
+			continue
+		}
+		var n BridgeNode
+		if err := json.Unmarshal([]byte(rec.PayloadJSON), &n); err != nil || n.ComponentID == "" {
+			continue
+		}
+		if n.Project == "" {
+			n.Project = "cloud"
+		}
+		s.setBridgeProbeDefaults(&n)
+		switch n.ProbeType {
+		case "bridge":
+		case "http":
+			if !s.validBridgeHealthURL(n.ProbeURL) {
+				continue
+			}
+		default:
+			continue
+		}
+		targets[i] = n
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -501,21 +550,31 @@ ON CONFLICT(probe_id) DO UPDATE SET region = excluded.region, last_seen_at = exc
 	}
 
 	applied := 0
-	for _, rec := range records {
+	for i, rec := range records {
 		switch rec.Kind {
 		case "target":
-			var n BridgeNode
-			if err := json.Unmarshal([]byte(rec.PayloadJSON), &n); err != nil || n.ComponentID == "" {
+			n, valid := targets[i]
+			if !valid {
 				continue
 			}
-			if n.Project == "" {
-				n.Project = "cloud"
-			}
-			if err := upsertComponentTx(ctx, tx, n.ComponentID, "", n.Project, "node", n.Name, n.NodeCode, n.OperatorStatus, n.CapacityState, n.WingsHold, n.Configured, "bridge", "", "", int(s.policy.NodeInterval/time.Second), 0, "bridge", now); err != nil {
+			effectiveAt, err := isNewerBridgeTargetTx(ctx, tx, peerID, rec.Seq, n, rec.CreatedAt)
+			if err != nil {
 				return 0, err
 			}
-			applied++
+			if effectiveAt.IsZero() {
+				continue
+			}
+			written, err := upsertBridgeNodeTx(ctx, tx, n, effectiveAt, bridgeTargetVersion{peerID: peerID, peerSeq: rec.Seq})
+			if err != nil {
+				return 0, err
+			}
+			if written {
+				applied++
+			}
 		case "sample":
+			if rec.CreatedAt.After(latestAllowed) {
+				continue
+			}
 			var body struct {
 				ProbeID string       `json:"probeId"`
 				Region  string       `json:"region"`
@@ -527,10 +586,13 @@ ON CONFLICT(probe_id) DO UPDATE SET region = excluded.region, last_seen_at = exc
 			if body.ProbeID == "" {
 				body.ProbeID = rec.ProbeID
 			}
-			if err := s.recordObserverSampleTx(ctx, tx, body.ProbeID, body.Region, body.Sample, now, false); err != nil {
+			written, err := s.recordObserverSampleTx(ctx, tx, body.ProbeID, body.Region, body.Sample, now, false)
+			if err != nil {
 				return 0, err
 			}
-			applied++
+			if written {
+				applied++
+			}
 		}
 	}
 
@@ -544,6 +606,41 @@ ON CONFLICT(peer_id) DO UPDATE SET last_seq = MAX(peer_cursors.last_seq, exclude
 		return 0, err
 	}
 	return applied, nil
+}
+
+// isNewerBridgeTargetTx returns the effective version time, or zero if the record is not applicable.
+func isNewerBridgeTargetTx(ctx context.Context, tx *sql.Tx, peerID string, seq int64, n BridgeNode, createdAt time.Time) (time.Time, error) {
+	var updatedRaw, localRaw, origin, currentPeerID string
+	var currentPeerSeq int64
+	err := tx.QueryRowContext(ctx, `SELECT updated_at, bridge_local_at, source_origin, bridge_peer_id, bridge_peer_seq FROM components WHERE component_id = ?`, n.ComponentID).
+		Scan(&updatedRaw, &localRaw, &origin, &currentPeerID, &currentPeerSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return createdAt, nil
+	}
+	if err != nil || origin != "bridge" {
+		return time.Time{}, err
+	}
+	if seq > 0 && currentPeerID == peerID {
+		if seq <= currentPeerSeq {
+			return time.Time{}, nil
+		}
+		return createdAt, nil
+	}
+	if localRaw == "" {
+		localRaw = updatedRaw
+	}
+	refTime, err := parseTime(localRaw)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if createdAt.After(refTime) {
+		return createdAt, nil
+	}
+	if n.OperatorStatus == "closed" && !createdAt.Before(refTime.Add(-maxIngestClockSkew)) {
+		// Favor closures within clock skew. The adjusted time is stored locally, not sent to peers.
+		return refTime, nil
+	}
+	return time.Time{}, nil
 }
 
 type StateTransition struct {
@@ -572,24 +669,39 @@ func (s *Store) ReconcileTransitions(ctx context.Context, resp StatusResponseExt
 		if compID == "" {
 			compID = fmt.Sprintf("comp:%d:%s", i, strings.ToLower(comp.Name))
 		}
-		var prevStatus, lastAlertStatus string
+		var prevStatus, lastAlertStatus, lastSlotRaw string
 		var failStreak, passStreak int
 		var lastAlertRaw sql.NullString
-		err := s.db.QueryRowContext(ctx, `SELECT current_status, fail_streak, pass_streak, last_alert_status, last_alert_at FROM component_quorum_state WHERE component_id = ?`, compID).
-			Scan(&prevStatus, &failStreak, &passStreak, &lastAlertStatus, &lastAlertRaw)
-		if errors.Is(err, sql.ErrNoRows) {
-			prevStatus = comp.Status
-		} else if err != nil {
+		err := s.db.QueryRowContext(ctx, `SELECT current_status, fail_streak, pass_streak, last_alert_status, last_alert_at, last_slot_at FROM component_quorum_state WHERE component_id = ?`, compID).
+			Scan(&prevStatus, &failStreak, &passStreak, &lastAlertStatus, &lastAlertRaw, &lastSlotRaw)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
 
 		isBad := comp.Status == sla.StatusDown || comp.Status == sla.StatusDegraded
-		if isBad {
-			failStreak++
-			passStreak = 0
+		prevBad := prevStatus == sla.StatusDown || prevStatus == sla.StatusDegraded
+		lastSlot, _ := parseTime(lastSlotRaw)
+		operatorBroken := comp.NodeState == "broken"
+		if operatorBroken || comp.CheckedAt == nil || comp.LatestProbe == nil || comp.Status == sla.StatusMaintenance {
+			// Operator overrides or stale telemetry are not additional probe slots.
+			failStreak, passStreak = 0, 0
 		} else {
-			passStreak++
-			failStreak = 0
+			slot := comp.LatestProbe.SlotAt
+			if slot.Before(lastSlot) {
+				continue
+			}
+			if lastSlot.IsZero() || isBad != prevBad {
+				failStreak, passStreak = 0, 0
+			}
+			if slot.After(lastSlot) || isBad != prevBad {
+				// A late vote may change the outcome of this slot, but repeated reads cannot count it twice.
+				if isBad {
+					failStreak++
+				} else {
+					passStreak++
+				}
+				lastSlotRaw = formatTime(slot)
+			}
 		}
 
 		reqFails := 1
@@ -603,7 +715,7 @@ func (s *Store) ReconcileTransitions(ctx context.Context, resp StatusResponseExt
 		}
 
 		shouldAlert := false
-		if isBad && failStreak >= reqFails && lastAlertStatus != comp.Status && now.Sub(lastAlertAt) >= cooldown {
+		if isBad && (failStreak >= reqFails || operatorBroken) && lastAlertStatus != comp.Status && now.Sub(lastAlertAt) >= cooldown {
 			shouldAlert = true
 		} else if comp.Status == sla.StatusOK && (lastAlertStatus == sla.StatusDown || lastAlertStatus == sla.StatusDegraded) && passStreak >= 1 {
 			shouldAlert = true
@@ -631,16 +743,17 @@ func (s *Store) ReconcileTransitions(ctx context.Context, resp StatusResponseExt
 		}
 
 		if _, err := s.db.ExecContext(ctx, `
-INSERT INTO component_quorum_state (component_id, current_status, fail_streak, pass_streak, last_alert_status, last_alert_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO component_quorum_state (component_id, current_status, fail_streak, pass_streak, last_alert_status, last_alert_at, last_slot_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(component_id) DO UPDATE SET
 	current_status = excluded.current_status,
 	fail_streak = excluded.fail_streak,
 	pass_streak = excluded.pass_streak,
 	last_alert_status = excluded.last_alert_status,
 	last_alert_at = excluded.last_alert_at,
+	last_slot_at = excluded.last_slot_at,
 	updated_at = excluded.updated_at`,
-			compID, comp.Status, failStreak, passStreak, newLastAlertStatus, newLastAlertAt, formatTime(now)); err != nil {
+			compID, comp.Status, failStreak, passStreak, newLastAlertStatus, newLastAlertAt, lastSlotRaw, formatTime(now)); err != nil {
 			return nil, err
 		}
 	}

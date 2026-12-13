@@ -22,6 +22,7 @@ type PeerSyncClient struct {
 	secret  []byte
 	peerURL string
 	client  *http.Client
+	nowFn   func() time.Time
 }
 
 func NewPeerSyncClient(hubID string, secret []byte, peerURL string, connectAddr ...string) *PeerSyncClient {
@@ -40,14 +41,29 @@ func NewPeerSyncClient(hubID string, secret []byte, peerURL string, connectAddr 
 		hubID:   hubID,
 		secret:  secret,
 		peerURL: peerURL,
-		client:  &http.Client{Timeout: 8 * time.Second, Transport: transport},
+		client: &http.Client{
+			Timeout:       8 * time.Second,
+			Transport:     transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
+}
+
+func (c *PeerSyncClient) currentTime(startedAt, base time.Time) time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	if base.IsZero() {
+		return time.Now().UTC()
+	}
+	return base.Add(time.Since(startedAt))
 }
 
 func (c *PeerSyncClient) SyncOnce(ctx context.Context, st *store.Store, peerID string, now time.Time) (int, error) {
 	if c.peerURL == "" {
 		return 0, nil
 	}
+	startedAt := time.Now()
 	totalApplied := 0
 	for page := 0; page < 50; page++ {
 		cursor, err := st.PeerCursor(ctx, peerID)
@@ -59,7 +75,7 @@ func (c *PeerSyncClient) SyncOnce(ctx context.Context, st *store.Store, peerID s
 		if err != nil {
 			return totalApplied, err
 		}
-		ts := strconv.FormatInt(now.UTC().Unix(), 10)
+		ts := strconv.FormatInt(c.currentTime(startedAt, now).Unix(), 10)
 		sig := proto.SignPayload(c.secret, ts, []byte(fmt.Sprintf("after=%d", cursor)))
 		req.Header.Set(proto.HeaderProbeID, c.hubID)
 		req.Header.Set(proto.HeaderTimestamp, ts)
@@ -74,6 +90,7 @@ func (c *PeerSyncClient) SyncOnce(ctx context.Context, st *store.Store, peerID s
 		if readErr != nil {
 			return totalApplied, readErr
 		}
+		receivedAt := c.currentTime(startedAt, now)
 		if resp.StatusCode != http.StatusOK {
 			return totalApplied, fmt.Errorf("peer sync status %d", resp.StatusCode)
 		}
@@ -81,7 +98,23 @@ func (c *PeerSyncClient) SyncOnce(ctx context.Context, st *store.Store, peerID s
 		if err := json.Unmarshal(body, &payload); err != nil {
 			return totalApplied, err
 		}
-		applied, err := st.ApplyPeerSync(ctx, payload.PeerID, payload.Region, payload.NextCursor, payload.Records, now)
+		if payload.PeerID != "" && payload.PeerID != peerID {
+			return totalApplied, fmt.Errorf("peer sync response identifies a different peer")
+		}
+		if payload.NextCursor < cursor {
+			return totalApplied, fmt.Errorf("peer sync cursor moved backwards: %d < %d", payload.NextCursor, cursor)
+		}
+		lastSeq := cursor
+		for _, rec := range payload.Records {
+			if rec.Seq <= lastSeq {
+				return totalApplied, fmt.Errorf("peer sync record sequence not increasing: %d <= %d", rec.Seq, lastSeq)
+			}
+			lastSeq = rec.Seq
+		}
+		if payload.NextCursor != lastSeq {
+			return totalApplied, fmt.Errorf("peer sync cursor does not match the last sequence: %d != %d", payload.NextCursor, lastSeq)
+		}
+		applied, err := st.ApplyPeerSync(ctx, peerID, payload.Region, payload.NextCursor, payload.Records, receivedAt)
 		if err != nil {
 			return totalApplied, err
 		}
@@ -106,7 +139,10 @@ func NewReportSender(probeID string, secret []byte, timeout time.Duration) *Repo
 	return &ReportSender{
 		probeID: probeID,
 		secret:  secret,
-		client:  &http.Client{Timeout: timeout},
+		client: &http.Client{
+			Timeout:       timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 

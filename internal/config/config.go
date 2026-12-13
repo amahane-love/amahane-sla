@@ -32,6 +32,21 @@ type TargetConfig struct {
 	PhaseSec    int    `json:"phaseSec"`
 }
 
+// MergeTargets deduplicates targets by component ID, with the first occurrence winning.
+func MergeTargets(primary, secondary []TargetConfig) []TargetConfig {
+	out := make([]TargetConfig, 0, len(primary)+len(secondary))
+	seen := make(map[string]struct{}, cap(out))
+	for _, group := range [][]TargetConfig{primary, secondary} {
+		for _, t := range group {
+			if _, ok := seen[t.ComponentID]; !ok {
+				seen[t.ComponentID] = struct{}{}
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
 type HubConfig struct {
 	ListenAddr        string
 	DBPath            string
@@ -50,6 +65,8 @@ type HubConfig struct {
 	SnapshotTTL       time.Duration
 	ProbeInterval     time.Duration
 	BridgeOrigin      string
+	BridgeNodesURL    string
+	BridgeSecret      []byte
 	BridgeProject     string
 	BridgeInterval    time.Duration
 	AlertDiscordHook  string
@@ -141,8 +158,22 @@ func LoadHubConfig() (HubConfig, error) {
 	bridgeOrigin := strings.TrimRight(strings.TrimSpace(os.Getenv("SLA_BRIDGE_STATUS_URL")), "/")
 	if bridgeOrigin != "" {
 		if _, err := url.ParseRequestURI(bridgeOrigin); err != nil {
-			return HubConfig{}, fmt.Errorf("invalid SLA_BRIDGE_STATUS_URL: %w", err)
+			return HubConfig{}, errors.New("invalid SLA_BRIDGE_STATUS_URL")
 		}
+	}
+
+	bridgeNodesURL := strings.TrimSpace(os.Getenv("SLA_BRIDGE_NODES_URL"))
+	if bridgeNodesURL != "" {
+		u, err := url.ParseRequestURI(bridgeNodesURL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.Contains(bridgeNodesURL, "#") {
+			return HubConfig{}, errors.New("SLA_BRIDGE_NODES_URL must be an absolute HTTPS URL without userinfo or a fragment")
+		}
+	}
+	bridgeSecret := strings.TrimSpace(os.Getenv("SLA_BRIDGE_SECRET"))
+	if bridgeSecret == "" {
+		bridgeSecret = secret
+	} else if len(bridgeSecret) < 16 {
+		return HubConfig{}, errors.New("SLA_BRIDGE_SECRET must be at least 16 characters")
 	}
 
 	return HubConfig{
@@ -163,6 +194,8 @@ func LoadHubConfig() (HubConfig, error) {
 		SnapshotTTL:       envDuration("SLA_SNAPSHOT_TTL", 30*time.Second),
 		ProbeInterval:     envDuration("SLA_PROBE_INTERVAL", time.Minute),
 		BridgeOrigin:      bridgeOrigin,
+		BridgeNodesURL:    bridgeNodesURL,
+		BridgeSecret:      []byte(bridgeSecret),
 		BridgeProject:     envOr("SLA_BRIDGE_PROJECT", projectName),
 		BridgeInterval:    envDuration("SLA_BRIDGE_INTERVAL", time.Minute),
 		AlertDiscordHook:  strings.TrimSpace(os.Getenv("SLA_ALERT_DISCORD_WEBHOOK")),

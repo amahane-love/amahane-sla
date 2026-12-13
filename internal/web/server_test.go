@@ -138,6 +138,7 @@ func TestWebEndpointsAndAuth(t *testing.T) {
 		},
 		ExpectedObservers: []config.ProbePeer{{ID: "sla-1", Region: "eu-1", Role: "hub"}},
 	}
+	st.SetExpectedObservers(cfg.HubID, cfg.ExpectedObservers, cfg.PeerStaleAfter)
 	if err := st.UpsertConfigTargets(context.Background(), cfg.ProjectName, cfg.Targets, now); err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +161,19 @@ func TestWebEndpointsAndAuth(t *testing.T) {
 		t.Fatalf("expected 401 on unsigned ingest, got %d", rec.Code)
 	}
 
-	// Signed ingest succeeds
+	// Even with a valid signature, reports from outside the configured roster are forbidden.
+	ts := strconv.FormatInt(now.Unix(), 10)
+	unlisted := []byte(`{"probeId":"unlisted","region":"eu"}`)
+	req := httptest.NewRequest(http.MethodPost, "/internal/ingest", bytes.NewReader(unlisted))
+	req.Header.Set(proto.HeaderTimestamp, ts)
+	req.Header.Set(proto.HeaderSignature, proto.SignPayload(secret, ts, unlisted))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unlisted observer, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Signed ingest succeeds for a listed observer.
 	reportBody, _ := json.Marshal(proto.ProbeReport{
 		ProbeID: "sla-1", Region: "eu-1", SentAt: now,
 		Samples: []proto.Sample{{
@@ -168,8 +181,7 @@ func TestWebEndpointsAndAuth(t *testing.T) {
 			SlotAt: now.Truncate(time.Minute), ObservedAt: now, IntervalSec: 60, Reachable: true, LatencyMs: 15,
 		}},
 	})
-	ts := strconv.FormatInt(now.Unix(), 10)
-	req := httptest.NewRequest(http.MethodPost, "/internal/ingest", bytes.NewReader(reportBody))
+	req = httptest.NewRequest(http.MethodPost, "/internal/ingest", bytes.NewReader(reportBody))
 	req.Header.Set(proto.HeaderTimestamp, ts)
 	req.Header.Set(proto.HeaderSignature, proto.SignPayload(secret, ts, reportBody))
 	rec = httptest.NewRecorder()
@@ -203,8 +215,8 @@ func TestWebEndpointsAndAuth(t *testing.T) {
 	req.Header.Set(proto.HeaderSignature, proto.SignPayload(secret, ts, []byte("after=0")))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on signed /internal/sync, got %d", rec.Code)
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected 200 and no-store on signed /internal/sync, got %d, headers %v", rec.Code, rec.Header())
 	}
 	var syncResp proto.SyncResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &syncResp); err != nil {
@@ -213,4 +225,79 @@ func TestWebEndpointsAndAuth(t *testing.T) {
 	if len(syncResp.Records) != 1 {
 		t.Fatalf("expected 1 sync record, got %d", len(syncResp.Records))
 	}
+}
+
+func TestWebBridgedProbeTargetsAndStatus(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:", sla.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	secret := []byte("test-web-bridge-signing-secret")
+	static := config.TargetConfig{ComponentID: "node:overridden", Kind: "node", Name: "Overrides", ProbeType: "http", URL: "https://static.example.invalid/health", IntervalSec: 60}
+	cfg := config.HubConfig{ProjectName: "cloud", HubID: "sla-1", HMACSecret: secret, Targets: []config.TargetConfig{static}}
+	if err := st.UpsertConfigTargets(ctx, "cloud", cfg.Targets, now); err != nil {
+		t.Fatal(err)
+	}
+	direct := store.BridgeNode{ComponentID: "node:eu-1", NodeCode: "eu-1", Name: "EU 1", CapacityState: "full", Configured: true, ProbeType: "http", ProbeURL: "https://8.8.8.8/wings/health"}
+	if err := st.UpsertBridgeNodes(ctx, "cloud", []store.BridgeNode{
+		direct,
+		{ComponentID: "node:overridden", NodeCode: "overridden", Name: "Overrides", Configured: true, ProbeType: "http", ProbeURL: "https://8.8.8.8/other/health"},
+		{ComponentID: "node:legacy", NodeCode: "legacy", Name: "Legacy", Configured: true},
+		{ComponentID: "node:unconfigured", NodeCode: "unconfigured", Name: "Unconfigured"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.IngestReport(ctx, proto.ProbeReport{ProbeID: cfg.HubID, Samples: []proto.Sample{{
+		ComponentID: direct.ComponentID, Kind: "node", Source: sla.SourceWings, Reachable: true,
+		IntervalSec: 60, ObservedAt: now, SlotAt: now.Truncate(time.Minute),
+	}}}, "hub", now, true); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := NewServer(cfg, st, slog.Default()).Handler()
+	req := httptest.NewRequest(http.MethodGet, "/internal/targets", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unsigned /internal/targets: got %d, want 401", rec.Code)
+	}
+	ts := strconv.FormatInt(now.Unix(), 10)
+	req.Header.Set(proto.HeaderTimestamp, ts)
+	req.Header.Set(proto.HeaderSignature, proto.SignPayload(secret, ts, []byte("targets")))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("signed /internal/targets: got %d, headers %v, body %s", rec.Code, rec.Header(), rec.Body)
+	}
+	var payload struct {
+		Targets []config.TargetConfig `json:"targets"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Targets) != 2 || payload.Targets[0] != static || payload.Targets[1].ComponentID != direct.ComponentID || payload.Targets[1].URL != direct.ProbeURL || payload.Targets[1].IntervalSec != 60 {
+		t.Fatalf("expected static override and one direct bridge target, got %+v", payload.Targets)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), direct.ProbeURL) {
+		t.Fatalf("public status got %d or leaked the probe URL: %s", rec.Code, rec.Body)
+	}
+	var status store.StatusResponseExt
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	for _, comp := range status.Components {
+		if comp.NodeCode == direct.NodeCode {
+			if comp.ID != "" || comp.Status != sla.StatusOK || comp.QuorumSummary != "1/1 ok" || comp.Capacity != "full" {
+				t.Fatalf("unexpected direct node status: %+v", comp)
+			}
+			return
+		}
+	}
+	t.Fatal("direct bridged node missing from public status")
 }
